@@ -1,34 +1,50 @@
-SESSION 2026-12-05 23:03 UTC
-Target 100/protocol | country Any | floor 60 KB/s
-Custom address 104.16.252.55 — trio ONLY, IP-verified ONLY
-WS only for trio. Longevity off (hysteria2/ss only).
-Subsystems: clash-api=FAIL proxy-path=FAIL | mode=clash
-Zip HUNT_EMPTY_GLOBAL_0CFG_IP-104-16-252-55_20261205-2303.zip (plain)
+SESSION 2026-12-05 23:17 UTC
+Target 100/protocol | tier floor gold | country Any
+Custom IP(s): 104.16.252.55  (vless/vmess/trojan ONLY)
+WS only for the trio. httpupgrade removed. Insecure variants: on
+Longevity: off
+Self-test FAILED | supported anytls, http, hysteria, hysteria2, socks, ss, trojan, tuic, vless, vmess, wireguard
+Zip HUNT_EMPTY_GLOBAL_0CFG_0G_20261205-2317.zip (plain)
 
 RESULTS
 -------
-vless       shipped   0  GOLD   0  SILVER   0  BRONZE   0  CF   0  best -
-            pool 0 -> reachable 0 -> built 0 -> lat 0 -> dl 0 -> G0 S0 B0 (retries 0, empty waves 0)
-vmess       shipped   0  GOLD   0  SILVER   0  BRONZE   0  CF   0  best -
-            pool 0 -> reachable 0 -> built 0 -> lat 0 -> dl 0 -> G0 S0 B0 (retries 0, empty waves 0)
-trojan      shipped   0  GOLD   0  SILVER   0  BRONZE   0  CF   0  best -
-            pool 0 -> reachable 0 -> built 0 -> lat 0 -> dl 0 -> G0 S0 B0 (retries 0, empty waves 0)
+vless       shipped   0  GOLD   0  SILVER   0  BRONZE   0  CF   0  INS   0
+            pool 0 -> candidates 0
+vmess       shipped   0  GOLD   0  SILVER   0  BRONZE   0  CF   0  INS   0
+            pool 0 -> candidates 0
+trojan      shipped   0  GOLD   0  SILVER   0  BRONZE   0  CF   0  INS   0
+            pool 0 -> candidates 0
 
-TIERS
------
-GOLD   2/3 latency rounds + bandwidth >= 60 KB/s
-       (3/3 rounds if the bandwidth subsystem is unavailable)
-SILVER 2/3 latency rounds, bandwidth unproven
-BRONZE 1 latency round succeeded
-All three connected for real. Bandwidth never blocks shipping.
+TIERS — all three proved traffic through the tunnel
+--------------------------------------------------
+GOLD    >=2 of 3 rounds AND 256 KB at >= 60 KB/s
+SILVER  real 256 KB download at >= 15 KB/s
+BRONZE  HTTP 204 served THROUGH the proxy. Works, but throttled.
+        Fine for chat/browsing. Not for video or large downloads.
 
-NAME
-----
-  🇩🇪 GOLD 38ms CF     trio: flag, tier, latency, CF = your custom IP
-  🇳🇱 47d GOLD 51ms    hysteria2/ss with longevity on: age in days
+NAME FORMAT
+-----------
+  <flag> [age] <TIER> <ms>ms [CF] [INS]
+  🇩🇪 GOLD 38ms CF        custom IP, full quality
+  🇳🇱 BRONZE 210ms CF INS  custom IP, throttled, TLS check disabled
 
-FILES
------
-  ALL_<protocol>.txt   bulk import
-  <protocol>/NNN_...   one config per file
-  WireGuard is plain INI text; rename .txt to .conf if needed.
+CF  = ships with your custom address, verified through it
+INS = allowInsecure=1. TLS certificate is NOT verified on that hop,
+      which means a network attacker could intercept it. Use for
+      browsing, not for anything sensitive.
+
+VERIFY
+------
+Every link was rebuilt, re-parsed, tested through its shipped address,
+then rechecked in a separate confirmation pass.
+Custom IP set -> ONLY IP variants ship. No original addresses.
+
+IF SHORT
+--------
+Find the biggest drop in the funnel above:
+  pool -> candidates  : DNS/TCP dead or no Host header
+  lat                 : handshake fails. Add more IPs to custom_address.
+  dl                  : throttled. bronze floor already accepts these.
+  confirmed           : died between passes. Real churn.
+
+WireGuard files are plain INI text; rename .txt to .conf if needed.
