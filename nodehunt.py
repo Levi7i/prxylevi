@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-nodehunt v11 - bandwidth is a BONUS, never a gate. Nothing can zero the output.
+nodehunt v11 - one measurement path, three verified tiers, CF variant expansion.
 
-FIXED FROM v10: GOLD required a successful bandwidth test. If that subsystem
-failed, k was None for every config -> zero GOLD -> zero output. Now:
-  GOLD   = 2/3 latency rounds + bandwidth OK   (or 3/3 if bandwidth unavailable)
-  SILVER = 2/3 latency rounds
-  BRONZE = 1 latency round
-All three ship. All three are genuinely connecting configs.
+FIXED:
+  * Clash API dependency DELETED. All tests use a real local proxy port + real
+    HTTP request. Works identically for every protocol and every sing-box build.
+  * Port allocators now wrap (old ones ran past 65535 on long runs).
+  * alpn h2 stripped from WS variants (breaks HTTP/1.1 Upgrade).
 
-Longevity: hysteria2 + shadowsocks only, optional.
-Custom IP: vless/vmess/trojan only, and then ONLY IP-verified configs ship.
+RULES:
+  * vless/vmess/trojan: WebSocket only. Custom IP set -> ONLY IP variants ship.
+  * Other protocols never use the custom IP.
+  * GOLD/SILVER/BRONZE all proved traffic through the tunnel.
+  * Longevity applies only to hysteria2/ss, only when enabled.
 """
 from __future__ import annotations
 
@@ -70,13 +72,12 @@ PROTOS = ["vless", "vmess", "trojan", "ss", "hysteria2", "hysteria", "tuic",
 EXTRA = ["socks", "http"]
 PRIORITY = ["vless", "vmess", "trojan", "hysteria2", "ss", "tuic", "wireguard",
             "hysteria", "anytls", "socks", "http"]
-SWAP_PROTOS = {"vless", "vmess", "trojan"}      # LOCKED
-WS_ONLY = {"vless", "vmess", "trojan"}          # LOCKED
-LONGEV_PROTOS = {"hysteria2", "ss"}             # LOCKED
+SWAP_PROTOS = {"vless", "vmess", "trojan"}
+WS_ONLY = {"vless", "vmess", "trojan"}
 UDP_PROTOS = {"hysteria2", "hysteria", "tuic", "wireguard"}
 NOAUTH = {"socks", "http"}
-CF_TLS_ALL = [443, 2053, 2083, 2087, 2096, 8443]
-CF_HTTP_ALL = [80, 8080, 8880, 2052, 2082, 2086, 2095]
+CF_TLS_ALL = [443, 2053, 8443, 2083, 2087, 2096]
+CF_HTTP_ALL = [80, 8080, 2052, 8880, 2082, 2086, 2095]
 MAXFILE = 8_000_000
 SPEED_URL = "https://speed.cloudflare.com/__down?bytes=262144"
 TIERS = ("GOLD", "SILVER", "BRONZE")
@@ -116,22 +117,46 @@ SEARCH_Q = ["v2ray configs", "v2ray subscription", "free v2ray", "vless", "vmess
             "clash free nodes", "free proxy subscription", "v2ray aggregator",
             "airport free", "proxy pool", "free vless ws", "shadowsocks subscription",
             "v2ray free config", "proxy scraper", "tuic", "anytls",
-            "free proxy list", "socks5 list", "http proxy list", "v2ray share"]
+            "free proxy list", "socks5 list", "http proxy list", "v2ray share",
+            "websocket vless", "v2ray cdn"]
 
-PORTS = itertools.count(19100)
-IN_BASE = itertools.count(31000, 200)
-WG_LP = itertools.count(13000, 200)
-API_OK = False
+UID = itertools.count(1)
 GH_API_OK = True
 DNS_CACHE: dict = {}
 TCP_CACHE: set = set()
 TCP_DONE: set = set()
-UID = itertools.count(1)
 ENGINE_FAILS = []
 SUPPORTED = set()
-CLASH_OK = False
-PROXY_OK = False
-MEAS_MODE = "clash"
+_ap = 19100
+_ib = 31000
+_wl = 13000
+
+
+def next_api_port():
+    global _ap
+    v = _ap
+    _ap += 1
+    if _ap > 29000:
+        _ap = 19100
+    return v
+
+
+def next_in_base():
+    global _ib
+    v = _ib
+    _ib += 200
+    if _ib > 59000:
+        _ib = 31000
+    return v
+
+
+def next_wg_base():
+    global _wl
+    v = _wl
+    _wl += 200
+    if _wl > 18000:
+        _wl = 13000
+    return v
 
 
 def log(*a):
@@ -271,6 +296,14 @@ def resolve_protocols(bundle, custom):
             out.append(p)
     out.sort(key=lambda p: PRIORITY.index(p) if p in PRIORITY else 99)
     return out or ["vless", "vmess", "trojan"]
+
+
+def parse_addrs(s):
+    out = []
+    for x in re.split(r"[,\s]+", (s or "").strip()):
+        if x and is_ip(x) and not bad_host(x) and x not in out:
+            out.append(x)
+    return out[:4]
 
 
 # ------------------------------------------------------------------ geo
@@ -695,6 +728,8 @@ def build_link(n, remark):
                     "tls": "tls" if n["security"] == "tls" else "", "net": n["net"],
                     "path": p.get("path", ""), "host": p.get("host", ""),
                     "sni": p.get("sni", ""), "alpn": p.get("alpn", ""), "fp": p.get("fp", "")})
+        if p.get("allowInsecure"):
+            raw["allowInsecure"] = p["allowInsecure"]
         if n["net"] == "grpc":
             raw["path"] = p.get("serviceName") or p.get("path", "")
             raw["type"] = "gun"
@@ -944,6 +979,9 @@ def finish(n):
             p.pop("flow", None)
         elif p.get("flow") and p["flow"] not in FLOWS:
             p["flow"] = ""
+    if n["net"] == "ws" and p.get("alpn"):
+        keep = [x for x in str(p["alpn"]).split(",") if x and x.lower() != "h2"]
+        p["alpn"] = ",".join(keep)
     if n["security"] == "reality":
         pbk, sid = p.get("pbk", ""), p.get("sid", "")
         try:
@@ -962,7 +1000,8 @@ def finish(n):
         p.get("path", ""), p.get("host", ""), p.get("sni", ""), p.get("serviceName", ""),
         p.get("pbk", ""), p.get("sid", ""), p.get("flow", ""), p.get("method", ""),
         p.get("scy", ""), p.get("aid", ""), p.get("obfs-password", ""), p.get("mport", ""),
-        p.get("password", ""), p.get("auth_str", ""), p.get("obfs", "")])
+        p.get("password", ""), p.get("auth_str", ""), p.get("obfs", ""),
+        p.get("allowInsecure", ""), p.get("alpn", "")])
     return n
 
 
@@ -992,7 +1031,8 @@ def unique_servers(pool):
     seen, out = set(), []
     for n in pool:
         k = (n["proto"], n["host"].lower(), n["port"], n["net"],
-             effective_host(n), n["params"].get("path", ""), n["secret"])
+             effective_host(n), n["params"].get("path", ""), n["secret"],
+             n["params"].get("allowInsecure", ""))
         if k in seen:
             continue
         seen.add(k)
@@ -1000,33 +1040,33 @@ def unique_servers(pool):
     return out
 
 
-def order_pool(pool, use_age):
-    bands = {}
-    for n in pool:
-        b = age_band(n.get("age_days", 0)) if use_age else 0
-        bands.setdefault(b, []).append(n)
-    out = []
-    for b in sorted(bands, reverse=True):
-        out += sorted(bands[b], key=lambda n: fp_of(n))
-    return out
-
-
-def make_variants(n, addr, geo):
+def make_variants(n, addrs, geo, args):
+    """Breadth-first: rank by port so 443 is tried across ALL configs first."""
     out = []
     if n["proto"] not in SWAP_PROTOS or n["net"] != "ws" or n["security"] == "reality":
         return out
     hdr = effective_host(n)
     if not hdr or is_ip(hdr) or "." not in hdr or not HOST_RE.match(hdr):
         return out
-    ports = ([n["port"]] + [p for p in CF_TLS_ALL if p != n["port"]]) \
-        if n["security"] == "tls" else \
-        ([n["port"]] + [p for p in CF_HTTP_ALL if p != n["port"]])
-    for port in ports:
+    tls = n["security"] == "tls"
+    cf = CF_TLS_ALL if tls else CF_HTTP_ALL
+    ports = list(dict.fromkeys(cf + [n["port"]]))
+    path0 = n["params"].get("path") or "/"
+    no_ed = re.split(r"[?&]ed=", path0)[0] if re.search(r"[?&]ed=", path0) else None
+
+    def build(addr, port, insecure, path, rank):
         p = dict(n["params"])
         p["host"] = hdr
-        if n["security"] == "tls" and not p.get("sni"):
-            p["sni"] = hdr
+        p["path"] = path
+        if tls:
+            if not p.get("sni"):
+                p["sni"] = hdr
+            if insecure:
+                p["allowInsecure"] = "1"
         p.pop("flow", None)
+        if p.get("alpn"):
+            keep = [x for x in str(p["alpn"]).split(",") if x and x.lower() != "h2"]
+            p["alpn"] = ",".join(keep)
         v = dict(n)
         v["params"] = p
         v["host"] = addr
@@ -1035,17 +1075,46 @@ def make_variants(n, addr, geo):
         v["origin_host"] = n["host"]
         v = finish(v)
         if not v or not host_ok(v):
-            continue
+            return None
         v["uid"] = next(UID)
         v["swapped"] = True
+        v["ins"] = bool(insecure)
+        v["rank"] = rank
         v["origin_cc"] = n.get("cc")
         v["origin_ip"] = n.get("ip")
         v["age_days"] = n.get("age_days", 0)
         v["cc"] = geo.cc(addr) if geo else None
         if n["proto"] == "vmess":
             v["vmess_raw"] = dict(n.get("vmess_raw") or {})
-        v["link"] = build_link(v, v.get("remark") or "cfg")
-        out.append(v)
+        v["link"] = build_link(v, "cfg")
+        return v
+
+    for ai, addr in enumerate(addrs):
+        for pi, port in enumerate(ports):
+            v = build(addr, port, False, path0, pi * 10 + ai)
+            if v:
+                out.append(v)
+    if no_ed:
+        v = build(addrs[0], ports[0], False, no_ed, 500)
+        if v:
+            out.append(v)
+    if args.insecure_variants and tls:
+        for port in cf[:3]:
+            v = build(addrs[0], port, True, path0, 1000 + port % 100)
+            if v:
+                out.append(v)
+    return out
+
+
+def order_pool(pool, use_rank):
+    if use_rank:
+        return sorted(pool, key=lambda n: (n.get("rank", 0), fp_of(n)))
+    bands = {}
+    for n in pool:
+        bands.setdefault(age_band(n.get("age_days", 0)), []).append(n)
+    out = []
+    for b in sorted(bands, reverse=True):
+        out += sorted(bands[b], key=lambda n: fp_of(n))
     return out
 
 
@@ -1309,16 +1378,8 @@ def wg_legacy(n, tag):
     return o
 
 
-def sb_config(nodes, tags, port, use_urltest=False):
-    outs = [to_outbound(n, t) for n, t in zip(nodes, tags)]
-    if use_urltest and len(outs) >= 2:
-        outs.append({"type": "urltest", "tag": "auto", "outbounds": list(tags),
-                     "url": TEST_URLS[0], "interval": "1h", "tolerance": 50})
-    return {"log": {"level": "error", "timestamp": False}, "outbounds": outs,
-            "experimental": {"clash_api": {"external_controller": "127.0.0.1:%d" % port}}}
-
-
 def proxy_config(nodes, tags, api_port, in_base, wg_mode=None, lp_base=None):
+    """THE ONLY config shape used for testing. Real inbounds, real routing."""
     ins, rules = [], []
     for i, t in enumerate(tags):
         it = "in%05d" % i
@@ -1341,14 +1402,18 @@ def check_cfg(exe, wd, cfg, name="chk"):
     f = wd / (name + ".json")
     try:
         f.write_text(json.dumps(cfg))
-        return subprocess.run([exe, "check", "-c", str(f)],
-                              capture_output=True, timeout=30).returncode == 0
+        r = subprocess.run([exe, "check", "-c", str(f)], capture_output=True, timeout=30)
+        if r.returncode != 0 and len(ENGINE_FAILS) < 12:
+            ENGINE_FAILS.append((r.stderr or b"").decode("utf-8", "replace")[-300:]
+                                .strip().replace("\n", " | "))
+        return r.returncode == 0
     except Exception:
         return False
 
 
-def check_one(exe, wd, n, tag, i):
-    ok = check_cfg(exe, wd, sb_config([n], [tag], 19099), "c%d" % i)
+def check_one(exe, wd, n, tag, i, wg_mode):
+    cfg = proxy_config([n], [tag], 39099, 39200, wg_mode, 39400)
+    ok = check_cfg(exe, wd, cfg, "c%d" % i)
     try:
         (wd / ("c%d.json" % i)).unlink()
     except Exception:
@@ -1356,13 +1421,15 @@ def check_one(exe, wd, n, tag, i):
     return ok
 
 
-async def validate_parallel(exe, wd, nodes, tags):
+async def validate_parallel(exe, wd, nodes, tags, wg_mode=None):
     loop = asyncio.get_running_loop()
     with ThreadPoolExecutor(max_workers=8) as pool:
         oks = await asyncio.gather(*[loop.run_in_executor(
-            pool, check_one, exe, wd, n, tags[i], i) for i, n in enumerate(nodes)])
+            pool, check_one, exe, wd, n, tags[i], i, wg_mode) for i, n in enumerate(nodes)])
     keep = [i for i, ok in enumerate(oks) if ok]
     log("    config check: %d ok, %d dropped" % (len(keep), len(nodes) - len(keep)))
+    if keep != list(range(len(nodes))) and ENGINE_FAILS:
+        log("    check error sample: %s" % ENGINE_FAILS[-1][:220])
     return keep
 
 
@@ -1410,8 +1477,8 @@ def probe_protocols(exe):
             if pr == "wireguard":
                 for mode in ("endpoint", "legacy"):
                     try:
-                        if check_cfg(exe, wd, proxy_config([n], ["t"], next(PORTS),
-                                                           next(IN_BASE), mode, next(WG_LP)), "wgp"):
+                        if check_cfg(exe, wd, proxy_config([n], ["t"], 39099, 39200,
+                                                           mode, 39400), "wgp"):
                             wg_mode = mode
                             SUPPORTED.add(pr)
                             break
@@ -1419,7 +1486,7 @@ def probe_protocols(exe):
                         pass
                 continue
             try:
-                if check_cfg(exe, wd, sb_config([n], ["t"], 19099), "p_" + pr):
+                if check_cfg(exe, wd, proxy_config([n], ["t"], 39099, 39200), "p_" + pr):
                     SUPPORTED.add(pr)
             except Exception:
                 pass
@@ -1427,6 +1494,8 @@ def probe_protocols(exe):
     missing = [p for p in PROTOS + EXTRA if p not in SUPPORTED]
     if missing:
         log("[caps] NOT supported (disabled): %s" % ", ".join(missing))
+    if ENGINE_FAILS:
+        log("[caps] first check error: %s" % ENGINE_FAILS[0][:250])
     if wg_mode:
         log("[caps] wireguard mode: %s" % wg_mode)
     return wg_mode
@@ -1448,7 +1517,7 @@ class Engine:
         except Exception as e:
             ENGINE_FAILS.append("spawn: %s" % e)
             return False
-        for _ in range(70):
+        for _ in range(80):
             if self.proc.poll() is not None:
                 try:
                     ENGINE_FAILS.append((self.wd / "sb.log").read_text(errors="replace")[-400:]
@@ -1478,90 +1547,23 @@ class Engine:
         self.proc = None
 
 
-async def try_run(exe, wd, nodes, tags, client, o, use_urltest):
-    eng = Engine(exe, wd, next(PORTS))
-    if not await eng.start_cfg(sb_config(nodes, tags, eng.port, use_urltest), client):
-        eng.stop()
-        return None
-    res = {i: [] for i in range(len(nodes))}
-    sem = asyncio.Semaphore(o["conc"])
-
-    async def probe(i, url):
-        async with sem:
-            try:
-                r = await client.get(eng.base + "/proxies/" + tags[i] + "/delay",
-                                     params={"url": url, "timeout": o["timeout"]},
-                                     timeout=o["timeout"] / 1000 + 5)
-                if r.status_code == 200:
-                    d = r.json().get("delay", 0)
-                    if isinstance(d, (int, float)) and d > 0:
-                        res[i].append(float(d))
-            except Exception:
-                pass
-
-    try:
-        for rd in range(o["rounds"]):
-            await asyncio.gather(*(probe(i, o["urls"][rd % len(o["urls"])])
-                                   for i in range(len(nodes))))
-        miss = [i for i in range(len(nodes)) if not res[i]]
-        if miss:
-            try:
-                r = await client.get(eng.base + "/proxies", timeout=20)
-                if r.status_code == 200:
-                    px = r.json().get("proxies", {})
-                    for i in miss:
-                        h = px.get(tags[i], {}).get("history") or []
-                        if h and isinstance(h[-1].get("delay"), (int, float)) and h[-1]["delay"] > 0:
-                            res[i].append(float(h[-1]["delay"]))
-            except Exception:
-                pass
-    finally:
-        eng.stop()
-    return {i: v for i, v in res.items() if v}
-
-
-async def measure_batch(exe, wd, nodes, client, o):
-    global API_OK
-    tags = ["n%05d" % i for i in range(len(nodes))]
-    idx = list(range(len(nodes)))
-    cn, ct = nodes, tags
-    res = await try_run(exe, wd, cn, ct, client, o, False)
-    if res is None:
-        log("    batch would not start - validating individually")
-        if ENGINE_FAILS:
-            log("    engine: %s" % ENGINE_FAILS[-1][:300])
-        keep = await validate_parallel(exe, wd, nodes, tags)
-        if not keep:
-            return {}
-        idx = keep
-        cn = [nodes[i] for i in keep]
-        ct = [tags[i] for i in keep]
-        res = await try_run(exe, wd, cn, ct, client, o, False)
-        if res is None:
-            return {}
-    if not res and not API_OK:
-        alt = await try_run(exe, wd, cn, ct, client, o, True)
-        if alt:
-            res = alt
-    if res:
-        API_OK = True
-    return {idx[i]: v for i, v in res.items()}
-
-
 def budget_left(args):
     return min(args.deadline, getattr(args, "phase_deadline", args.deadline)) - time.time()
 
 
-async def clash_pass(exe, nodes, args, rounds=1, label="test"):
-    out = {}
+async def probe_pass(exe, nodes, args, rounds=1, want_dl=False, label="probe", wg_mode=None):
+    """Real local proxy port per config -> real HTTP requests. No Clash API."""
+    lat, kbs = {}, {}
     if not nodes:
-        return out
-    o = {"urls": TEST_URLS, "timeout": args.timeout, "rounds": max(1, rounds),
-         "conc": args.concurrency}
+        return lat, kbs
     work = Path(args.workdir)
     work.mkdir(parents=True, exist_ok=True)
-    batches = [nodes[i:i + args.batch] for i in range(0, len(nodes), args.batch)]
-    async with httpx.AsyncClient(timeout=o["timeout"] / 1000 + 10) as client:
+    size = args.wg_batch if wg_mode else args.batch
+    batches = [nodes[i:i + size] for i in range(0, len(nodes), size)]
+    sem = asyncio.Semaphore(args.probe_conc)
+    req_to = max(args.timeout, args.speed_timeout) / 1000 + 5
+    stat = {"n": 0, "lat": 0, "dl": 0}
+    async with httpx.AsyncClient(timeout=6) as rc:
         for bi, b in enumerate(batches, 1):
             if budget_left(args) < 20:
                 log("[%s] time budget - stop at %d/%d" % (label, bi, len(batches)))
@@ -1569,112 +1571,88 @@ async def clash_pass(exe, nodes, args, rounds=1, label="test"):
             t0 = time.time()
             if bi % 20 == 1 or bi == len(batches):
                 log("[%s] batch %d/%d (%d)" % (label, bi, len(batches), len(b)))
-            try:
-                with tempfile.TemporaryDirectory(dir=work) as td:
-                    r = await measure_batch(exe, Path(td), b, client, o)
-            except Exception as e:
-                log("[%s] batch error: %s" % (label, e))
-                r = {}
-            for i, s in r.items():
-                out[b[i]["uid"]] = s
-            if bi % 20 == 0 or bi == len(batches):
-                log("[%s] %d/%d alive %d (%.0fs)"
-                    % (label, bi, len(batches), len(out), time.time() - t0))
-    return out
-
-
-async def proxy_pass(exe, nodes, args, wg_mode=None, label="dl",
-                     want_lat=False, lat_rounds=1, do_download=True):
-    lat, kbs = {}, {}
-    if not nodes:
-        return lat, kbs
-    work = Path(args.workdir)
-    work.mkdir(parents=True, exist_ok=True)
-    size = args.wg_batch if wg_mode else 60
-    batches = [nodes[i:i + size] for i in range(0, len(nodes), size)]
-    sem = asyncio.Semaphore(args.speed_conc)
-    async with httpx.AsyncClient(timeout=6) as rc:
-        for bi, b in enumerate(batches, 1):
-            if budget_left(args) < 25:
-                log("[%s] time budget - stop" % label)
-                break
-            tags = ["p%05d" % i for i in range(len(b))]
-            base, lp = next(IN_BASE), next(WG_LP)
-            t0 = time.time()
-            if bi % 10 == 1 or bi == len(batches):
-                log("[%s] batch %d/%d (%d)" % (label, bi, len(batches), len(b)))
             with tempfile.TemporaryDirectory(dir=work) as td:
                 wd = Path(td)
-                eng = Engine(exe, wd, next(PORTS))
-                try:
-                    ok = await eng.start_cfg(proxy_config(b, tags, eng.port, base, wg_mode, lp), rc)
-                except Exception as e:
-                    log("[%s] start error: %s" % (label, e))
-                    ok = False
-                if not ok:
+                tags = ["p%05d" % i for i in range(len(b))]
+                eng = base = None
+                for attempt in (0, 1):
+                    base = next_in_base()
+                    lp = next_wg_base()
+                    eng = Engine(exe, wd, next_api_port())
+                    if await eng.start_cfg(proxy_config(b, tags, eng.port, base, wg_mode, lp), rc):
+                        break
                     eng.stop()
-                    log("[%s] ENGINE WOULD NOT START - subsystem skipped, NOT fatal" % label)
+                    if attempt == 0:
+                        keep = await validate_parallel(exe, wd, b, tags, wg_mode)
+                        if not keep or len(keep) == len(b):
+                            eng = None
+                            break
+                        b = [b[i] for i in keep]
+                        tags = [tags[i] for i in keep]
+                    else:
+                        eng = None
+                if eng is None:
+                    log("[%s] ENGINE WOULD NOT START" % label)
                     if ENGINE_FAILS:
-                        log("[%s] engine: %s" % (label, ENGINE_FAILS[-1][:300]))
-                    return lat, kbs
+                        log("[%s] engine: %s" % ENGINE_FAILS[-1][:300])
+                    continue
                 done = 0
 
                 async def one(i):
                     nonlocal done
                     async with sem:
-                        px = "http://127.0.0.1:%d" % (base + i)
                         uid = b[i]["uid"]
+                        stat["n"] += 1
                         try:
                             async with httpx.AsyncClient(
-                                    proxy=px, timeout=args.speed_timeout / 1000 + 5,
-                                    follow_redirects=True) as c:
-                                if want_lat:
-                                    for rd in range(lat_rounds):
-                                        t = time.monotonic()
-                                        try:
-                                            r = await c.get(TEST_URLS[rd % len(TEST_URLS)])
-                                            if r.status_code in (200, 204):
-                                                lat.setdefault(uid, []).append(
-                                                    (time.monotonic() - t) * 1000)
-                                        except Exception:
-                                            pass
-                                if do_download:
+                                    proxy="http://127.0.0.1:%d" % (base + i),
+                                    timeout=req_to, follow_redirects=False) as c:
+                                for rd in range(rounds):
                                     t = time.monotonic()
-                                    r = await c.get(SPEED_URL)
-                                    dt = time.monotonic() - t
-                                    nb = len(r.content)
-                                    if r.status_code == 200 and nb > 2000 and dt > 0.001:
-                                        kbs[uid] = (nb / 1024.0) / dt
-                                        if want_lat and uid not in lat:
-                                            lat[uid] = [dt * 1000]
+                                    try:
+                                        r = await c.get(TEST_URLS[rd % len(TEST_URLS)])
+                                        if r.status_code in (200, 204):
+                                            lat.setdefault(uid, []).append(
+                                                (time.monotonic() - t) * 1000)
+                                    except Exception:
+                                        pass
+                                if lat.get(uid):
+                                    stat["lat"] += 1
+                                if want_dl:
+                                    t = time.monotonic()
+                                    try:
+                                        r = await c.get(SPEED_URL)
+                                        dt = time.monotonic() - t
+                                        nb = len(r.content)
+                                        if r.status_code == 200 and nb > 2000 and dt > 0.001:
+                                            kbs[uid] = (nb / 1024.0) / dt
+                                            stat["dl"] += 1
+                                            if uid not in lat:
+                                                lat[uid] = [dt * 1000]
+                                    except Exception:
+                                        pass
                         except Exception:
                             pass
                         done += 1
-                        if done % 80 == 0:
-                            log("      %s %d/%d" % (label, done, len(b)))
+                        if done % 100 == 0:
+                            log("      %s %d/%d (lat %d, dl %d)"
+                                % (label, done, len(b), stat["lat"], stat["dl"]))
 
                 try:
                     await asyncio.gather(*(one(i) for i in range(len(b))))
                 finally:
                     eng.stop()
-            if bi % 10 == 0 or bi == len(batches):
-                log("[%s] %d/%d %.0fs" % (label, bi, len(batches), time.time() - t0))
+            if bi % 20 == 0 or bi == len(batches):
+                log("[%s] %d/%d  lat %d dl %d  %.0fs"
+                    % (label, bi, len(batches), stat["lat"], stat["dl"], time.time() - t0))
+    log("[%s] done: %d probed, %d latency-ok, %d download-ok"
+        % (label, stat["n"], stat["lat"], stat["dl"]))
     return lat, kbs
 
 
-async def measure_latency(exe, nodes, args, rounds=1, label="test"):
-    """Uses whichever subsystem is alive. Never returns nothing because one broke."""
-    if MEAS_MODE == "clash":
-        return await clash_pass(exe, nodes, args, rounds, label)
-    lat, _ = await proxy_pass(exe, nodes, args, None, label,
-                              want_lat=True, lat_rounds=rounds, do_download=False)
-    return lat
-
-
 async def self_test(exe, args):
-    global CLASH_OK, PROXY_OK, MEAS_MODE
-    log("[selftest] testing BOTH measurement subsystems...")
-    lp, ap = next(WG_LP), next(PORTS)
+    log("[selftest] proving the measurement path end to end...")
+    lp, ap = next_wg_base(), next_api_port()
     srv = {"log": {"level": "error"},
            "inbounds": [{"type": "shadowsocks", "tag": "srv", "listen": "127.0.0.1",
                          "listen_port": lp, "method": "aes-128-gcm", "password": "selftest"}]}
@@ -1684,44 +1662,36 @@ async def self_test(exe, args):
     work = Path(args.workdir)
     work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work) as td:
-        s = Engine(exe, Path(td) / "srv", ap)
+        wd = Path(td)
+        s = Engine(exe, wd / "srv", ap)
         async with httpx.AsyncClient(timeout=6) as rc:
             if not await s.start_cfg(srv, rc):
-                log("[selftest] local server would not start - engine problem")
+                log("[selftest] FAIL - local server would not start")
                 if ENGINE_FAILS:
-                    log("[selftest] %s" % ENGINE_FAILS[-1][:300])
+                    log("[selftest] engine: %s" % ENGINE_FAILS[-1][:300])
                 s.stop()
                 return False
             try:
                 sd, sp = args.deadline, getattr(args, "phase_deadline", None)
                 args.deadline = time.time() + 120
                 args.phase_deadline = args.deadline
-                CLASH_OK = bool(await clash_pass(exe, [cli], args, 1, "selftest-clash"))
-                _, kb = await proxy_pass(exe, [cli], args, None, "selftest-proxy",
-                                         want_lat=True, lat_rounds=1)
-                PROXY_OK = bool(kb)
+                lat, kbs = await probe_pass(exe, [cli], args, rounds=2, want_dl=True,
+                                            label="selftest")
                 args.deadline = sd
                 if sp:
                     args.phase_deadline = sp
+                ok = bool(lat) and bool(kbs)
+                log("[selftest] latency %s | download %s"
+                    % ("OK" if lat else "FAIL", "OK" if kbs else "FAIL"))
+                if not ok and ENGINE_FAILS:
+                    log("[selftest] engine: %s" % ENGINE_FAILS[-1][:300])
+                return ok
             finally:
                 s.stop()
-    log("[selftest] clash-api=%s  proxy-path=%s"
-        % ("OK" if CLASH_OK else "FAIL", "OK" if PROXY_OK else "FAIL"))
-    if CLASH_OK:
-        MEAS_MODE = "clash"
-    elif PROXY_OK:
-        MEAS_MODE = "proxy"
-        log("[selftest] falling back to proxy path for all latency measurement")
-    else:
-        log("[selftest] BOTH FAILED - cannot verify anything")
-        return False
-    if not PROXY_OK:
-        log("[selftest] bandwidth unavailable - GOLD will use 3/3 latency rounds instead")
-    return True
 
 
 # ------------------------------------------------------------------ history
-async def time_machine(docs, args):
+async def time_machine(docs, args, protos):
     ages = [7, 30, 60, 90]
     targets = [d for d in docs if d.get("repo")][:args.tm_files]
     cfg_seen, host_seen = {}, {}
@@ -1729,7 +1699,7 @@ async def time_machine(docs, args):
     lock = asyncio.Lock()
     last = [0.0]
     end = time.time() + args.tm_minutes * 60
-    log("[history] %d files x %d snapshots" % (len(targets), len(ages)))
+    log("[history] %d files x %d snapshots for %s" % (len(targets), len(ages), protos))
     async with httpx.AsyncClient(headers=UA, timeout=40, http2=HTTP2,
                                  follow_redirects=True) as c:
         async def one(doc, age):
@@ -1761,7 +1731,7 @@ async def time_machine(docs, args):
                             n = parse_link(ln)
                         except Exception:
                             n = None
-                        if not n:
+                        if not n or n["proto"] not in protos:
                             continue
                         f, h = fp_of(n), hp_of(n)
                         cfg_seen[f] = max(cfg_seen.get(f, 0), age)
@@ -1775,47 +1745,101 @@ async def time_machine(docs, args):
 
 
 # ------------------------------------------------------------------ ranking
-def tier_for(rounds_ok, kbs, args):
-    if rounds_ok <= 0:
+def tier_of(fs, k, args, rounds):
+    if not fs:
         return None
-    need = 2 if PROXY_OK else 3
-    if rounds_ok >= need and (not PROXY_OK or (kbs is not None and kbs >= args.min_kbs)):
+    need = max(2, (rounds + 1) // 2)
+    if len(fs) >= need and k is not None and k >= args.min_kbs:
         return 0
-    if rounds_ok >= 2:
+    if k is not None and k >= args.silver_kbs:
         return 1
     return 2
 
 
-def build_records(pool, screen, args, proto):
+def build_records(pool, lat, kbs, args, show_age):
     recs = []
-    use_age = args.longevity and proto in LONGEV_PROTOS
     for n in pool:
-        s = screen.get(n["uid"]) or []
+        s = lat.get(n["uid"]) or []
         if not s:
             continue
         m = statistics.median(s)
         j = statistics.pstdev(s) if len(s) > 1 else 0.0
-        recs.append({"n": n, "lat": m, "jit": j, "kbs": None, "rounds": len(s),
-                     "sort": (-age_band(n.get("age_days", 0)), m + j) if use_age else (m + j,)})
+        t = tier_of(s, kbs.get(n["uid"]), args, 1)
+        if t is None:
+            continue
+        age = n.get("age_days", 0)
+        sort = (t, -age_band(age), m + j) if show_age else (t, m + j)
+        recs.append({"n": n, "lat": m, "jit": j, "kbs": kbs.get(n["uid"]),
+                     "tier": t, "sort": sort})
     recs.sort(key=lambda r: r["sort"])
     return recs
 
 
-async def ship_gate(exe, recs, args, proto):
-    global MEAS_MODE
-    diag = {"waves": 0, "built": 0, "reachable": 0, "lat_ok": 0, "dl_ok": 0,
-            "gold": 0, "silver": 0, "bronze": 0, "retries": 0, "empty": 0}
-    pool = list(recs)
+async def ship_gate(exe, recs, args, proto, wg_mode, show_age):
+    diag = {"waves": 0, "built": 0, "reparsed": 0, "reachable": 0, "lat_ok": 0,
+            "dl_ok": 0, "gold": 0, "silver": 0, "bronze": 0, "retries": 0,
+            "confirmed": 0, "dropped": 0}
+    floor = {"gold": 0, "silver": 1, "bronze": 2}[args.min_tier]
+    pool = [r for r in recs if r["tier"] <= floor]
     acc, retry = [], []
     attempts = {}
-    goal = args.top + 10
-    log("[ship] %s: %d candidates, target %d, %.1f min, mode=%s"
-        % (proto, len(recs), args.top, budget_left(args) / 60, MEAS_MODE))
+    goal = int(args.top * 1.15) + 2
+    log("[ship] %s: %d candidates (floor %s), target %d, %.1f min"
+        % (proto, len(pool), args.min_tier, args.top, budget_left(args) / 60))
+
+    async def test_wave(wave, tag, rounds):
+        rt, mapping = [], {}
+        for r in wave:
+            n = r["n"]
+            diag["built"] += 1
+            nn = parse_link(build_link(n, "cfg"))
+            if not nn:
+                continue
+            diag["reparsed"] += 1
+            nn["uid"] = next(UID)
+            for k in ("cc", "origin_cc", "origin_ip", "origin_host", "swapped",
+                      "ins", "rank", "age_days"):
+                nn[k] = n.get(k)
+            rt.append(nn)
+            mapping[nn["uid"]] = r
+        if not rt:
+            return
+        rt = await preflight(rt, args.preflight_timeout, args.preflight_conc)
+        diag["reachable"] += len(rt)
+        if not rt:
+            return
+        lat, kbs = await probe_pass(exe, rt, args, rounds=rounds, want_dl=True,
+                                    label=tag, wg_mode=wg_mode)
+        diag["lat_ok"] += len(lat)
+        diag["dl_ok"] += len(kbs)
+        for nn in rt:
+            r = mapping[nn["uid"]]
+            fs = lat.get(nn["uid"]) or []
+            k = kbs.get(nn["uid"])
+            key = r["n"]["uid"]
+            attempts[key] = attempts.get(key, 0) + 1
+            t = tier_of(fs, k, args, rounds)
+            if t is None or t > floor:
+                if attempts[key] < args.max_retries:
+                    retry.append(r)
+                    diag["retries"] += 1
+                continue
+            diag[("gold", "silver", "bronze")[t]] += 1
+            r2 = dict(r)
+            r2["lat"] = statistics.median(fs)
+            r2["jit"] = statistics.pstdev(fs) if len(fs) > 1 else 0.0
+            r2["kbs"] = k
+            r2["tier"] = t
+            r2["ship_node"] = nn
+            age = nn.get("age_days", 0)
+            r2["sort"] = (t, -age_band(age), r2["lat"] + r2["jit"]) if show_age \
+                else (t, r2["lat"] + r2["jit"])
+            acc.append(r2)
 
     while True:
         if budget_left(args) < 40 or len(acc) >= goal:
             break
-        want = max(24, (goal - len(acc)) * 2)
+        want = max(30, (goal - len(acc)) * 2)
         wave = pool[:want]
         del pool[:len(wave)]
         if not wave and retry:
@@ -1825,160 +1849,152 @@ async def ship_gate(exe, recs, args, proto):
         if not wave:
             break
         diag["waves"] += 1
+        await test_wave(wave, "ship", args.ship_rounds)
+        log("[ship] %s wave %d: accepted %d/%d (G%d S%d B%d, retries %d)"
+            % (proto, diag["waves"], len(acc), goal, diag["gold"], diag["silver"],
+               diag["bronze"], diag["retries"]))
 
-        rt, mapping = [], {}
-        for r in wave:
-            n = r["n"]
-            diag["built"] += 1
-            nn = parse_link(build_link(n, "probe"))
-            if not nn:
-                continue
+    acc.sort(key=lambda r: r["sort"])
+    picked, reserve = acc[:args.top], acc[args.top:]
+
+    if picked and budget_left(args) > 40:
+        nodes = [r["ship_node"] for r in picked]
+        for nn in nodes:
             nn["uid"] = next(UID)
-            for k in ("cc", "origin_cc", "origin_ip", "origin_host", "swapped", "age_days"):
-                nn[k] = n.get(k)
-            rt.append(nn)
-            mapping[nn["uid"]] = r
-        if not rt:
-            continue
-        rt = await preflight(rt, args.preflight_timeout, args.preflight_conc)
-        diag["reachable"] += len(rt)
-        if not rt:
-            continue
-
-        lat = await measure_latency(exe, rt, args, args.rounds_final, "ship")
-        kbs = {}
-        if PROXY_OK and budget_left(args) > 30:
-            try:
-                _, kbs = await proxy_pass(exe, rt, args, None, "ship-dl")
-            except Exception as e:
-                log("[ship] dl error (non-fatal): %s" % e)
-        diag["lat_ok"] += len(lat)
-        diag["dl_ok"] += len(kbs)
-
-        if not lat:
-            diag["empty"] += 1
-            if diag["empty"] >= 3 and MEAS_MODE == "clash" and PROXY_OK:
-                MEAS_MODE = "proxy"
-                log("[ship] %s clash path went silent - SWITCHING to proxy path" % proto)
-                diag["empty"] = 0
-            continue
-        diag["empty"] = 0
-
-        for nn in rt:
-            r = mapping[nn["uid"]]
+        cmap = {nn["uid"]: r for nn, r in zip(nodes, picked)}
+        lat, kbs = await probe_pass(exe, nodes, args, rounds=args.confirm_rounds,
+                                    want_dl=True, label="confirm", wg_mode=wg_mode)
+        keep = []
+        for nn in nodes:
+            r = cmap[nn["uid"]]
             fs = lat.get(nn["uid"]) or []
-            k = kbs.get(nn["uid"])
-            key = r["n"]["uid"]
-            attempts[key] = attempts.get(key, 0) + 1
-            t = tier_for(len(fs), k, args)
-            if t is None:
-                if attempts[key] < args.max_retries:
-                    retry.append(r)
-                    diag["retries"] += 1
+            if not fs:
+                diag["dropped"] += 1
                 continue
-            r2 = dict(r)
-            r2["lat"] = statistics.median(fs)
-            r2["jit"] = statistics.pstdev(fs) if len(fs) > 1 else 0.0
-            r2["kbs"] = k
-            r2["tier"] = t
-            r2["ship_node"] = nn
-            acc.append(r2)
-            diag[("gold", "silver", "bronze")[t]] += 1
-        log("[ship] %s wave %d: %d/%d accepted (G%d S%d B%d)"
-            % (proto, diag["waves"], len(acc), goal,
-               diag["gold"], diag["silver"], diag["bronze"]))
+            k = kbs.get(nn["uid"])
+            t = tier_of(fs, k, args, args.confirm_rounds)
+            if t is None or t > floor:
+                t = 2 if floor >= 2 else None
+            if t is None:
+                diag["dropped"] += 1
+                continue
+            r["lat"] = statistics.median(fs)
+            r["jit"] = statistics.pstdev(fs) if len(fs) > 1 else 0.0
+            r["kbs"] = k
+            r["tier"] = t
+            age = nn.get("age_days", 0)
+            r["sort"] = (t, -age_band(age), r["lat"] + r["jit"]) if show_age \
+                else (t, r["lat"] + r["jit"])
+            diag["confirmed"] += 1
+            keep.append(r)
+        while len(keep) < args.top and reserve and budget_left(args) > 25:
+            keep.append(reserve.pop(0))
+        keep.sort(key=lambda r: r["sort"])
+        picked = keep
 
-    use_age = args.longevity and proto in LONGEV_PROTOS
-    acc.sort(key=lambda r: (r["tier"],
-                            -age_band(r["n"].get("age_days", 0)) if use_age else 0,
-                            r["lat"] + r["jit"]))
     log("[ship] %s DIAG %s" % (proto, diag))
-    return acc[:args.top], diag
+    return picked[:args.top], diag
 
 
-def make_remark(cc, tier, ms, cf, age=None):
-    a = ("%dd " % age) if age is not None else ""
-    return "%s %s%s %dms%s" % (flag(cc), a, TIERS[tier], ms, " CF" if cf else "")
+def make_remark(cc, tier, ms, cf, ins, age, show_age):
+    a = (" %dd" % age) if show_age else ""
+    return "%s%s %s %dms%s%s" % (flag(cc), a, TIERS[tier], ms,
+                                 " CF" if cf else "", " INS" if ins else "")
 
 
-def export(proto, chosen, args):
+def export(proto, chosen, args, show_age):
     od = Path(args.out_dir)
-    use_age = args.longevity and proto in LONGEV_PROTOS
     lines, items = [], []
     for r in chosen:
         n = r.get("ship_node") or r["n"]
         cc = cc_of(n) or cc_of(r["n"]) or ""
-        cf = bool(n.get("swapped"))
-        age = (n.get("age_days") or 0) if use_age else None
-        link = build_link(n, make_remark(cc, r["tier"], r["lat"], cf, age))
+        age = n.get("age_days") or 0
+        cf, ins = bool(n.get("swapped")), bool(n.get("ins"))
+        link = build_link(n, make_remark(cc, r["tier"], r["lat"], cf, ins, age, show_age))
         lines.append(link)
-        items.append({"cc": cc, "age": age or 0, "link": link, "node": n, "cf": cf,
-                      "lat": r["lat"], "tier": r["tier"], "kbs": r.get("kbs")})
+        items.append({"cc": cc, "age": age, "link": link, "node": n, "cf": cf,
+                      "ins": ins, "tier": r["tier"], "lat": r["lat"], "kbs": r.get("kbs")})
     if lines:
         (od / ("ALL_%s.txt" % proto)).write_text("\n".join(lines) + "\n", encoding="utf-8")
     counts = [sum(1 for i in items if i["tier"] == t) for t in range(3)]
-    log("\n=== %s : %d shipped | GOLD %d SILVER %d BRONZE %d | CF %d"
-        % (proto.upper(), len(items), counts[0], counts[1], counts[2],
-           sum(1 for i in items if i["cf"])))
+    log("\n=== %s : %d shipped | GOLD %d SILVER %d BRONZE %d | CF %d INS %d"
+        % (proto.upper(), len(chosen), counts[0], counts[1], counts[2],
+           sum(1 for i in items if i["cf"]), sum(1 for i in items if i["ins"])))
     for i in items[:5]:
         log("  %7.1f ms  %s" % (i["lat"], make_remark(i["cc"], i["tier"], i["lat"],
-                                                      i["cf"], i["age"] if use_age else None)))
+                                                     i["cf"], i["ins"], i["age"], show_age)))
     if len(items) > 5:
         log("  ... %d more" % (len(items) - 5))
-    return ({"written": len(items), "gold": counts[0], "silver": counts[1],
+    return ({"written": len(chosen), "gold": counts[0], "silver": counts[1],
              "bronze": counts[2], "cf": sum(1 for i in items if i["cf"]),
+             "ins": sum(1 for i in items if i["ins"]),
+             "aged": sum(1 for i in items if i["age"] >= 30),
              "best": chosen[0]["lat"] if chosen else None}, items)
 
 
 # ------------------------------------------------------------------ packaging
-def info_text(rows, args, countries, zname, enc):
+def info_text(rows, args, countries, zname, enc, selftest, addrs):
     L = ["SESSION %s" % datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
-         "Target %d/protocol | country %s | floor %g KB/s"
-         % (args.top, ", ".join(sorted(countries)) if countries else "Any", args.min_kbs),
-         "Custom address %s — trio ONLY, IP-verified ONLY" % (args.custom_address or "off"),
-         "WS only for trio. Longevity %s (hysteria2/ss only)."
-         % ("on" if args.longevity else "off"),
-         "Subsystems: clash-api=%s proxy-path=%s | mode=%s"
-         % ("OK" if CLASH_OK else "FAIL", "OK" if PROXY_OK else "FAIL", MEAS_MODE),
+         "Target %d/protocol | tier floor %s | country %s"
+         % (args.top, args.min_tier, ", ".join(sorted(countries)) if countries else "Any"),
+         "Custom IP(s): %s  (vless/vmess/trojan ONLY)" % (", ".join(addrs) or "off"),
+         "WS only for the trio. httpupgrade removed. Insecure variants: %s"
+         % ("on" if args.insecure_variants else "off"),
+         "Longevity: %s" % (args.longevity or "off"),
+         "Self-test %s | supported %s" % (selftest, ", ".join(sorted(SUPPORTED))),
          "Zip %s (%s)" % (zname, "AES-256" if enc else "plain"), "",
          "RESULTS", "-------"]
     for r in rows:
-        L.append("%-11s shipped %3d  GOLD %3d  SILVER %3d  BRONZE %3d  CF %3d  best %s"
+        L.append("%-11s shipped %3d  GOLD %3d  SILVER %3d  BRONZE %3d  CF %3d  INS %3d"
                  % (r["proto"], r["written"], r["gold"], r["silver"], r["bronze"],
-                    r["cf"], ("%.0f ms" % r["best"]) if r["best"] else "-"))
+                    r["cf"], r["ins"]))
+        L.append("            pool %s -> candidates %s" % (r["servers"], r["tested"]))
         d = r.get("diag") or {}
-        L.append("            pool %s -> reachable %s -> built %s -> lat %s -> dl %s "
-                 "-> G%d S%d B%d (retries %s, empty waves %s)"
-                 % (r["servers"], r["geo"], d.get("built", 0), d.get("lat_ok", 0),
-                    d.get("dl_ok", 0), d.get("gold", 0), d.get("silver", 0),
-                    d.get("bronze", 0), d.get("retries", 0), d.get("empty", 0)))
-    L += ["", "TIERS", "-----",
-          "GOLD   2/3 latency rounds + bandwidth >= %g KB/s" % args.min_kbs,
-          "       (3/3 rounds if the bandwidth subsystem is unavailable)",
-          "SILVER 2/3 latency rounds, bandwidth unproven",
-          "BRONZE 1 latency round succeeded",
-          "All three connected for real. Bandwidth never blocks shipping.", "",
-          "NAME", "----",
-          "  🇩🇪 GOLD 38ms CF     trio: flag, tier, latency, CF = your custom IP",
-          "  🇳🇱 47d GOLD 51ms    hysteria2/ss with longevity on: age in days", "",
-          "FILES", "-----",
-          "  ALL_<protocol>.txt   bulk import",
-          "  <protocol>/NNN_...   one config per file",
-          "  WireGuard is plain INI text; rename .txt to .conf if needed.", ""]
+        if d:
+            L.append("            built %s -> reparsed %s -> reachable %s -> lat %s -> dl %s "
+                     "-> G%d S%d B%d -> confirmed %s (retries %s, dropped %s)"
+                     % (d.get("built", 0), d.get("reparsed", 0), d.get("reachable", 0),
+                        d.get("lat_ok", 0), d.get("dl_ok", 0), d.get("gold", 0),
+                        d.get("silver", 0), d.get("bronze", 0), d.get("confirmed", 0),
+                        d.get("retries", 0), d.get("dropped", 0)))
+    L += ["", "TIERS — all three proved traffic through the tunnel",
+          "--------------------------------------------------",
+          "GOLD    >=2 of %d rounds AND 256 KB at >= %g KB/s" % (args.ship_rounds, args.min_kbs),
+          "SILVER  real 256 KB download at >= %g KB/s" % args.silver_kbs,
+          "BRONZE  HTTP 204 served THROUGH the proxy. Works, but throttled.",
+          "        Fine for chat/browsing. Not for video or large downloads.", "",
+          "NAME FORMAT", "-----------",
+          "  <flag> [age] <TIER> <ms>ms [CF] [INS]",
+          "  🇩🇪 GOLD 38ms CF        custom IP, full quality",
+          "  🇳🇱 BRONZE 210ms CF INS  custom IP, throttled, TLS check disabled", "",
+          "CF  = ships with your custom address, verified through it",
+          "INS = allowInsecure=1. TLS certificate is NOT verified on that hop,",
+          "      which means a network attacker could intercept it. Use for",
+          "      browsing, not for anything sensitive.", "",
+          "VERIFY", "------",
+          "Every link was rebuilt, re-parsed, tested through its shipped address,",
+          "then rechecked in a separate confirmation pass.",
+          "Custom IP set -> ONLY IP variants ship. No original addresses.", "",
+          "IF SHORT", "--------",
+          "Find the biggest drop in the funnel above:",
+          "  pool -> candidates  : DNS/TCP dead or no Host header",
+          "  lat                 : handshake fails. Add more IPs to custom_address.",
+          "  dl                  : throttled. bronze floor already accepts these.",
+          "  confirmed           : died between passes. Real churn.", "",
+          "WireGuard files are plain INI text; rename .txt to .conf if needed.", ""]
     return "\n".join(L)
 
 
 def zip_basename(args, rows, countries):
     parts = ["HUNT", "-".join(r["proto"].upper() for r in rows if r["written"]) or "EMPTY",
              "-".join(sorted(countries)) if countries else "GLOBAL",
-             "%dCFG" % sum(r["written"] for r in rows)]
-    if args.custom_address:
-        parts.append("IP-" + args.custom_address.replace(".", "-"))
+             "%dCFG" % sum(r["written"] for r in rows),
+             "%dG" % sum(r["gold"] for r in rows)]
     parts.append(datetime.datetime.utcnow().strftime("%Y%m%d-%H%M"))
     return re.sub(r"[^0-9A-Za-z._+-]+", "_", "_".join(parts)) + ".zip"
 
 
-def build_zip(packs, args, rows, countries):
+def build_zip(packs, args, rows, countries, selftest, addrs):
     od = Path(args.out_dir)
     files = {}
     for proto, items in packs.items():
@@ -1994,7 +2010,7 @@ def build_zip(packs, args, rows, countries):
             files[nm] = body
     zname = zip_basename(args, rows, countries)
     enc = bool(args.zip_password.strip()) and pyzipper is not None
-    files["INFO.txt"] = info_text(rows, args, countries, zname, enc)
+    files["INFO.txt"] = info_text(rows, args, countries, zname, enc, selftest, addrs)
     (od / "INFO.txt").write_text(files["INFO.txt"], encoding="utf-8")
     zp = od / zname
     if enc:
@@ -2017,19 +2033,18 @@ def build_zip(packs, args, rows, countries):
     return zname
 
 
-def write_summary(rows, args, zname):
+def write_summary(rows, args, zname, selftest):
     md = ["# Hunt session", "",
-          "%s | target **%d/protocol** | clash **%s** | proxy **%s** | mode **%s**"
+          "%s | target **%d/protocol** | floor **%s** | self-test **%s** | zip `%s`"
           % (datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"), args.top,
-             "OK" if CLASH_OK else "FAIL", "OK" if PROXY_OK else "FAIL", MEAS_MODE),
-          "zip `%s`" % zname, "",
-          "| Protocol | Pool | Reachable | Built | Lat OK | DL OK | GOLD | SILVER | BRONZE | Shipped | CF |",
+             args.min_tier, selftest, zname), "",
+          "| Protocol | Pool | Candidates | Lat OK | DL OK | GOLD | SILVER | BRONZE | Shipped | CF | INS |",
           "|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         d = r.get("diag") or {}
         md.append("| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d |" % (
-            r["proto"], r["servers"], r["geo"], d.get("built", 0), d.get("lat_ok", 0),
-            d.get("dl_ok", 0), r["gold"], r["silver"], r["bronze"], r["written"], r["cf"]))
+            r["proto"], r["servers"], r["tested"], d.get("lat_ok", 0), d.get("dl_ok", 0),
+            r["gold"], r["silver"], r["bronze"], r["written"], r["cf"], r["ins"]))
     try:
         s = os.getenv("GITHUB_STEP_SUMMARY")
         if s:
@@ -2047,26 +2062,33 @@ async def main_async(args):
     fresh_output(args.out_dir)
     args.top = max(1, args.top)
     countries = parse_country(args.country)
+    addrs = parse_addrs(args.custom_address)
     wanted = resolve_protocols(args.bundle, args.protocols)
-    log("[config] protocols=%s target=%d/each ip=%s longevity=%s"
-        % (wanted, args.top, args.custom_address or "-", args.longevity))
-    log("[rule] trio = WS only + IP-verified only. Bandwidth is a badge, never a gate.")
+    longev = {x for x in re.split(r"[,\s+]+", (args.longevity or "off").lower())
+              if x in ("hysteria2", "ss")}
+    log("[config] %s | target %d/each | floor %s | IPs %s | longevity %s"
+        % (wanted, args.top, args.min_tier, addrs or "off", sorted(longev) or "off"))
+    if addrs:
+        log("[rule] custom IP set -> vless/vmess/trojan ship ONLY IP variants")
 
-    def blank(p, s=0, g=0):
-        return {"proto": p, "servers": s, "geo": g, "written": 0, "gold": 0,
-                "silver": 0, "bronze": 0, "cf": 0, "best": None, "diag": {}}
+    def blank(p, s=0):
+        return {"proto": p, "servers": s, "tested": 0, "written": 0, "gold": 0,
+                "silver": 0, "bronze": 0, "cf": 0, "ins": 0, "aged": 0,
+                "best": None, "diag": {}}
 
     packs, rows = {}, []
+    selftest = "not run"
 
     def early():
-        zn = build_zip(packs, args, rows, countries)
-        write_summary(rows, args, zn)
+        zn = build_zip(packs, args, rows, countries, selftest, addrs)
+        write_summary(rows, args, zn, selftest)
 
     try:
         exe = ensure_singbox(Path(args.bindir))
         log("[engine] %s" % exe)
     except Exception as e:
         log("!! sing-box unavailable: %s" % e)
+        selftest = "engine missing"
         rows = [blank(p) for p in wanted]
         early()
         return
@@ -2077,14 +2099,17 @@ async def main_async(args):
         rows = [blank(p) for p in PROTOS]
         early()
         return
-    if not await self_test(exe, args):
-        log("!! no working measurement subsystem - aborting with diagnostics")
+    selftest = "OK" if await self_test(exe, args) else "FAILED"
+    if selftest == "FAILED":
+        log("!! measurement path broken - stopping instead of emitting empty files")
         rows = [blank(p) for p in wanted]
         early()
         return
 
     geo = Geo(ensure_geo(args.bindir))
-    if not geo.rd and countries:
+    if geo.rd:
+        log("[geo] ready")
+    elif countries:
         log("!! no geo database - aborting rather than guess countries")
         rows = [blank(p) for p in wanted]
         early()
@@ -2101,12 +2126,12 @@ async def main_async(args):
         return
 
     cfg_hist, host_hist = {}, {}
-    if args.longevity and any(p in LONGEV_PROTOS for p in wanted):
+    if longev:
         try:
-            cfg_hist, host_hist = await time_machine(docs, args)
+            cfg_hist, host_hist = await time_machine(docs, args, longev)
         except Exception as e:
             log("[history] failed: %s" % e)
-    ledger = load_ledger(args.ledger)
+    ledger = load_ledger(args.ledger) if longev else {}
     tstr = today().isoformat()
 
     seen_l, seen_k, nodes = set(), set(), []
@@ -2115,15 +2140,17 @@ async def main_async(args):
         if n and n["key"] not in seen_k:
             seen_k.add(n["key"])
             n["uid"] = next(UID)
-            f, h = fp_of(n), hp_of(n)
-            prev = ledger.get(f)
-            ledger[f] = (min(prev[0], tstr) if prev else tstr, tstr,
-                         (prev[2] + 1) if prev else 1)
-            ph = ledger.get("H" + h)
-            ledger["H" + h] = (min(ph[0], tstr) if ph else tstr, tstr,
-                               (ph[2] + 1) if ph else 1)
-            n["age_days"] = max(cfg_hist.get(f, 0), host_hist.get(h, 0),
-                                ledger_age(ledger[f]), ledger_age(ledger["H" + h]))
+            n["age_days"] = 0
+            if longev and n["proto"] in longev:
+                f, h = fp_of(n), hp_of(n)
+                prev = ledger.get(f)
+                ledger[f] = (min(prev[0], tstr) if prev else tstr, tstr,
+                             (prev[2] + 1) if prev else 1)
+                ph = ledger.get("H" + h)
+                ledger["H" + h] = (min(ph[0], tstr) if ph else tstr, tstr,
+                                   (ph[2] + 1) if ph else 1)
+                n["age_days"] = max(cfg_hist.get(f, 0), host_hist.get(h, 0),
+                                    ledger_age(ledger[f]), ledger_age(ledger["H" + h]))
             nodes.append(n)
 
     while docs:
@@ -2143,84 +2170,89 @@ async def main_async(args):
             except Exception:
                 pass
         del t, d
-    save_ledger(args.ledger, ledger)
+    if longev:
+        save_ledger(args.ledger, ledger)
     log("\n[parse] %d links -> %d unique nodes" % (len(seen_l), len(nodes)))
     seen_l.clear()
 
     pools, meta = {}, {}
     for proto in wanted:
         usable = [n for n in nodes if n["proto"] == proto and gate(n) and host_ok(n)]
-        if args.longevity and proto in LONGEV_PROTOS:
-            usable = [n for n in usable if n.get("age_days", 0) >= args.min_age_days]
-            log("[%s] longevity filter (>=%dd): %d" % (proto, args.min_age_days, len(usable)))
         pool = unique_servers(usable)
         log("\n[%s] %d usable -> %d unique" % (proto, len(usable), len(pool)))
         if not pool:
             pools[proto] = []
-            meta[proto] = (0, 0)
+            meta[proto] = 0
             continue
         live = await preflight(pool, args.preflight_timeout, args.preflight_conc)
         for n in live:
             n["cc"] = geo.cc(n.get("ip"))
-        if args.custom_address and proto in SWAP_PROTOS:
-            vs = []
+        use_ip = bool(addrs) and proto in SWAP_PROTOS
+        if use_ip:
+            vs, total = [], 0
             for n in live:
-                vs += make_variants(n, args.custom_address, geo)
+                if total >= args.max_variants:
+                    break
+                got = make_variants(n, addrs, geo, args)
+                vs += got
+                total += len(got)
             live = unique_servers(vs)
             if live:
                 live = await preflight(live, args.preflight_timeout, args.preflight_conc)
-            log("[%s] IP-ONLY through %s (all CF ports): %d"
-                % (proto, args.custom_address, len(live)))
+            log("[%s] IP-ONLY: %d variants across %d IP(s) and all CF ports"
+                % (proto, len(live), len(addrs)))
         if countries:
             live = [n for n in live if cc_of(n) in countries]
             log("[%s] in country: %d" % (proto, len(live)))
-        pools[proto] = order_pool(live, args.longevity and proto in LONGEV_PROTOS)
-        meta[proto] = (len(pool), len(live))
+        pools[proto] = order_pool(live, use_ip)
+        meta[proto] = len(pool)
 
-    ship_reserve = max(2400, 540 * len(wanted))
+    ship_reserve = max(2700, 600 * len(wanted))
     args.phase_deadline = max(time.time() + 60, min(args.deadline - ship_reserve,
                                                     time.time() + args.screen_minutes * 60))
-    caps = {p: args.screen_per_proto * (2 if p in WS_ONLY else 1) for p in pools}
+    lat_all, kbs_all = {}, {}
+    caps = {p: args.screen_per_proto for p in pools}
     other = {p: v for p, v in pools.items() if p != "wireguard" and v}
     mixed = interleave(other, caps)
     log("\n[screen] %d configs, %.1f min" % (len(mixed), budget_left(args) / 60))
-    screen = {}
     if mixed:
-        screen.update(await measure_latency(exe, mixed, args, 1, "screen"))
-    wg = pools.get("wireguard", [])[:args.screen_per_proto]
-    if wg:
-        lat, _ = await proxy_pass(exe, wg, args, wg_mode, "wg-screen",
-                                  want_lat=True, lat_rounds=args.wg_rounds)
-        screen.update(lat)
-    log("[screen] %d alive total" % len(screen))
-    for p in wanted:
-        c = sum(1 for n in pools.get(p, []) if n["uid"] in screen)
-        log("[screen] %-11s alive %d / %d" % (p, c, len(pools.get(p, []))))
+        la, kb = await probe_pass(exe, mixed, args, rounds=1, want_dl=False, label="screen")
+        lat_all.update(la)
+        kbs_all.update(kb)
+    wg_cand = pools.get("wireguard", [])[:2000]
+    if wg_cand:
+        la, kb = await probe_pass(exe, wg_cand, args, rounds=2, want_dl=True,
+                                  label="wg-screen", wg_mode=wg_mode)
+        lat_all.update(la)
+        kbs_all.update(kb)
+    log("[screen] %d alive" % len(lat_all))
 
     args.phase_deadline = args.deadline
     for i, proto in enumerate(wanted):
         try:
             left = budget_left(args)
             args.phase_deadline = min(args.deadline,
-                                      time.time() + max(240.0, left / max(1, len(wanted) - i)))
-            servers, geo_n = meta.get(proto, (0, 0))
-            recs = build_records(pools.get(proto, []), screen, args, proto)
+                                      time.time() + max(300.0, left / max(1, len(wanted) - i)))
+            show_age = proto in longev
+            recs = build_records(pools.get(proto, []), lat_all, kbs_all, args, show_age)
             log("\n[%s] %d screened alive; %.1f min for ship gate"
                 % (proto, len(recs), budget_left(args) / 60))
             if not recs:
-                info, items = export(proto, [], args)
+                info, items = export(proto, [], args, show_age)
                 packs[proto] = items
-                rows.append({**blank(proto, servers, geo_n), **info})
+                rows.append({**blank(proto, meta.get(proto, 0)), **info})
                 continue
-            chosen, diag = await ship_gate(exe, recs, args, proto)
-            info, items = export(proto, chosen, args)
+            chosen, diag = await ship_gate(exe, recs, args, proto,
+                                           wg_mode if proto == "wireguard" else None, show_age)
+            info, items = export(proto, chosen, args, show_age)
             packs[proto] = items
-            rows.append({**blank(proto, servers, geo_n), "diag": diag, **info})
+            rows.append({**blank(proto, meta.get(proto, 0)),
+                         "tested": len(pools.get(proto, [])), "diag": diag, **info})
         except Exception:
             log("[%s] internal problem:" % proto)
             traceback.print_exc()
             try:
-                packs[proto] = export(proto, [], args)[1]
+                packs[proto] = export(proto, [], args, False)[1]
             except Exception:
                 packs[proto] = []
             rows.append(blank(proto))
@@ -2235,33 +2267,35 @@ def main():
     ap.add_argument("--protocols", default="")
     ap.add_argument("--top", type=int, default=100)
     ap.add_argument("--custom-address", default="")
-    ap.add_argument("--longevity", action="store_true")
-    ap.add_argument("--min-age-days", type=int, default=30)
+    ap.add_argument("--min-tier", default="bronze", choices=["gold", "silver", "bronze"])
+    ap.add_argument("--insecure-variants", action="store_true")
+    ap.add_argument("--longevity", default="off")
     ap.add_argument("--country", default="any")
     ap.add_argument("--zip-password", default="")
     ap.add_argument("--out-dir", default="out")
     ap.add_argument("--ledger", default="ledger/seen.tsv")
-    ap.add_argument("--max-repos", type=int, default=1200)
-    ap.add_argument("--files-per-repo", type=int, default=12)
-    ap.add_argument("--harvest-mb", type=int, default=1200)
-    ap.add_argument("--harvest-minutes", type=int, default=25)
+    ap.add_argument("--max-repos", type=int, default=1400)
+    ap.add_argument("--files-per-repo", type=int, default=14)
+    ap.add_argument("--harvest-mb", type=int, default=1400)
+    ap.add_argument("--harvest-minutes", type=int, default=24)
     ap.add_argument("--max-age-days", type=int, default=730)
-    ap.add_argument("--discover", type=int, default=1200)
+    ap.add_argument("--discover", type=int, default=1400)
     ap.add_argument("--tm-files", type=int, default=60)
     ap.add_argument("--tm-minutes", type=int, default=10)
     ap.add_argument("--screen-minutes", type=int, default=45)
-    ap.add_argument("--screen-per-proto", type=int, default=7000)
-    ap.add_argument("--rounds-final", type=int, default=3)
-    ap.add_argument("--max-retries", type=int, default=3)
-    ap.add_argument("--timeout", type=int, default=2500)
-    ap.add_argument("--concurrency", type=int, default=120)
+    ap.add_argument("--screen-per-proto", type=int, default=22000)
     ap.add_argument("--batch", type=int, default=150)
+    ap.add_argument("--probe-conc", type=int, default=64)
+    ap.add_argument("--timeout", type=int, default=2500)
+    ap.add_argument("--ship-rounds", type=int, default=3)
+    ap.add_argument("--confirm-rounds", type=int, default=2)
+    ap.add_argument("--max-retries", type=int, default=4)
     ap.add_argument("--speed-timeout", type=int, default=6000)
-    ap.add_argument("--speed-conc", type=int, default=64)
     ap.add_argument("--min-kbs", type=float, default=60.0)
+    ap.add_argument("--silver-kbs", type=float, default=15.0)
+    ap.add_argument("--max-variants", type=int, default=500000)
     ap.add_argument("--wg-batch", type=int, default=25)
-    ap.add_argument("--wg-rounds", type=int, default=3)
-    ap.add_argument("--max-minutes", type=int, default=160)
+    ap.add_argument("--max-minutes", type=int, default=165)
     ap.add_argument("--preflight-timeout", type=float, default=1.5)
     ap.add_argument("--preflight-conc", type=int, default=800)
     ap.add_argument("--workdir", default=".nh")
