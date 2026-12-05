@@ -20,7 +20,7 @@ on:
           - wireguard
           - CUSTOM
       protocols:
-        description: "Only if bundle=CUSTOM. e.g. vless,vmess,trojan,hysteria2"
+        description: "Only if bundle=CUSTOM"
         required: false
         default: ""
         type: string
@@ -30,26 +30,28 @@ on:
         default: "100"
         type: string
       custom_address:
-        description: "Custom IP - trio ONLY, and ONLY IP-verified configs will ship"
+        description: "Custom IP(s) comma-separated. vless/vmess/trojan ONLY. Blank = use own addresses"
         required: false
         default: "104.16.252.55"
         type: string
+      min_tier:
+        description: "bronze = fill the bucket | silver = need real bandwidth | gold = strict"
+        required: true
+        default: "bronze"
+        type: choice
+        options: [bronze, silver, gold]
+      insecure_variants:
+        description: "Also try allowInsecure=1 (tagged INS). More yield, weaker TLS check"
+        required: true
+        default: "yes"
+        type: choice
+        options: ["yes", "no"]
       longevity:
-        description: "Age evidence - applies ONLY to hysteria2 + shadowsocks"
+        description: "Age evidence for hysteria2 / ss ONLY. Never affects the trio"
         required: true
         default: "off"
         type: choice
-        options: ["off", "on"]
-      min_age_days:
-        description: "Min age when longevity=on (hysteria2/ss only)"
-        required: true
-        default: "30"
-        type: string
-      min_kbs:
-        description: "KB/s for GOLD badge (does NOT block shipping)"
-        required: true
-        default: "60"
-        type: string
+        options: ["off", "hysteria2", "ss", "hysteria2+ss"]
       country:
         description: "Country flag"
         required: true
@@ -79,7 +81,7 @@ concurrency:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 175
+    timeout-minutes: 178
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -112,30 +114,29 @@ jobs:
           PROTOCOLS: ${{ github.event.inputs.protocols }}
           QUANTITY: ${{ github.event.inputs.quantity || '100' }}
           ADDR: ${{ github.event.inputs.custom_address }}
+          TIER: ${{ github.event.inputs.min_tier || 'bronze' }}
+          INSEC: ${{ github.event.inputs.insecure_variants || 'yes' }}
           LONGEV: ${{ github.event.inputs.longevity || 'off' }}
-          MINAGE: ${{ github.event.inputs.min_age_days || '30' }}
-          MINKBS: ${{ github.event.inputs.min_kbs || '60' }}
           COUNTRY: ${{ github.event.inputs.country_code || github.event.inputs.country || 'any' }}
           ZPASS: ${{ github.event.inputs.zip_password }}
         run: |
-          LG=""
-          if [ "$LONGEV" = "on" ]; then LG="--longevity"; fi
+          IV=""; if [ "$INSEC" = "yes" ]; then IV="--insecure-variants"; fi
           python nodehunt.py \
             --bundle "$BUNDLE" --protocols "$PROTOCOLS" \
             --top "$QUANTITY" --custom-address "$ADDR" \
-            --min-kbs "$MINKBS" --min-age-days "$MINAGE" \
-            --country "$COUNTRY" --zip-password "$ZPASS" \
+            --min-tier "$TIER" --longevity "$LONGEV" \
+            --country "$COUNTRY" --zip-password "$ZPASS" $IV \
             --out-dir out --ledger ledger/seen.tsv \
-            --max-repos 1200 --files-per-repo 12 \
-            --harvest-mb 1200 --harvest-minutes 25 \
-            --max-age-days 730 --discover 1200 \
+            --max-repos 1400 --files-per-repo 14 \
+            --harvest-mb 1400 --harvest-minutes 24 \
+            --max-age-days 730 --discover 1400 \
             --tm-files 60 --tm-minutes 10 \
-            --screen-minutes 45 --screen-per-proto 7000 \
-            --batch 150 --concurrency 120 --timeout 2500 \
-            --rounds-final 3 --max-retries 3 \
-            --speed-timeout 6000 --speed-conc 64 \
-            --wg-batch 25 --wg-rounds 3 \
-            --max-minutes 160 $LG
+            --screen-minutes 45 --screen-per-proto 22000 \
+            --batch 150 --probe-conc 64 --timeout 2500 \
+            --ship-rounds 3 --confirm-rounds 2 --max-retries 4 \
+            --speed-timeout 6000 --min-kbs 60 --silver-kbs 15 \
+            --max-variants 500000 --wg-batch 25 \
+            --max-minutes 165
 
       - name: Save into repo
         if: always()
