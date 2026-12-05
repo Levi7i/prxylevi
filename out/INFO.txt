@@ -1,48 +1,31 @@
-SESSION 2026-12-05 13:37 UTC
-Target 60 per protocol | ip_policy ip_prefer | floor 60 KB/s | country Any
-Custom address 104.16.252.55 — vless/vmess/trojan ONLY
-WS only for vless/vmess/trojan. httpupgrade removed.
-Self-test FAILED | supported anytls, http, hysteria, hysteria2, socks, ss, trojan, tuic, vless, vmess, wireguard
-Zip HUNT_VLESS-VMESS_GLOBAL_36CFG_IP-104-16-252-55_20261205-1337.zip (plain)
+SESSION 2026-12-05 23:03 UTC
+Target 100/protocol | country Any | floor 60 KB/s
+Custom address 104.16.252.55 — trio ONLY, IP-verified ONLY
+WS only for trio. Longevity off (hysteria2/ss only).
+Subsystems: clash-api=FAIL proxy-path=FAIL | mode=clash
+Zip HUNT_EMPTY_GLOBAL_0CFG_IP-104-16-252-55_20261205-2303.zip (plain)
 
 RESULTS
 -------
-vless       shipped  12  CF   0  age>=30d   0  0d  12  best 106 ms
-            pool 26297 -> reachable 82519 -> screened 82519
-            built 66 -> reparsed 66 -> reachable 66 -> lat 55 -> dl 26 -> gold 12 -> confirmed 12 (retries 36, dropped 0)
-vmess       shipped  24  CF   4  age>=30d   0  0d  24  best 166 ms
-            pool 5844 -> reachable 10821 -> screened 10821
-            built 67 -> reparsed 67 -> reachable 67 -> lat 41 -> dl 53 -> gold 24 -> confirmed 24 (retries 29, dropped 0)
-trojan      shipped   0  CF   0  age>=30d   0  0d   0  best -
-            pool 1393 -> reachable 4420 -> screened 0
+vless       shipped   0  GOLD   0  SILVER   0  BRONZE   0  CF   0  best -
+            pool 0 -> reachable 0 -> built 0 -> lat 0 -> dl 0 -> G0 S0 B0 (retries 0, empty waves 0)
+vmess       shipped   0  GOLD   0  SILVER   0  BRONZE   0  CF   0  best -
+            pool 0 -> reachable 0 -> built 0 -> lat 0 -> dl 0 -> G0 S0 B0 (retries 0, empty waves 0)
+trojan      shipped   0  GOLD   0  SILVER   0  BRONZE   0  CF   0  best -
+            pool 0 -> reachable 0 -> built 0 -> lat 0 -> dl 0 -> G0 S0 B0 (retries 0, empty waves 0)
 
-NAME FORMAT
------------
-  <flag> <age>d GOLD <latency>ms [CF]
-  🇩🇪 47d GOLD 38ms CF   -> proven 47 days, ships with your custom IP
-  🇳🇱 0d GOLD 51ms       -> live + GOLD, no history evidence, own address
+TIERS
+-----
+GOLD   2/3 latency rounds + bandwidth >= 60 KB/s
+       (3/3 rounds if the bandwidth subsystem is unavailable)
+SILVER 2/3 latency rounds, bandwidth unproven
+BRONZE 1 latency round succeeded
+All three connected for real. Bandwidth never blocks shipping.
 
-AGE
----
-Age = days since this config OR its server endpoint appeared in a git
-snapshot (7/30/60/90 days back) or in the cross-run ledger. Server-level
-matching is used because credentials rotate daily while servers persist.
-It is evidence of persistence, not a guarantee of daily uptime.
-AGE NEVER FILTERS. It only ranks and labels.
-
-QUALITY
--------
-GOLD = stable across 3 rounds AND a real 256 KB download >= 60 KB/s.
-Every link was rebuilt, re-parsed, tested through its shipped address,
-then rechecked in a separate confirmation pass.
-
-IF A PROTOCOL IS SHORT
-----------------------
-Read its funnel line above. The stage with the biggest drop is the cause:
-  pool -> reachable   : DNS/TCP dead. Source churn.
-  screened            : proxy handshake fails. Try ip_policy=ip_off.
-  lat -> dl           : connects but no real bandwidth. Lower min_kbs.
-  gold -> confirmed   : died between passes. Real churn, not a bug.
+NAME
+----
+  🇩🇪 GOLD 38ms CF     trio: flag, tier, latency, CF = your custom IP
+  🇳🇱 47d GOLD 51ms    hysteria2/ss with longevity on: age in days
 
 FILES
 -----
