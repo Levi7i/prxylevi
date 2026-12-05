@@ -4,19 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       bundle:
-        description: "Protocols (CUSTOM = type your own list below)"
+        description: "Protocols (CUSTOM = type your own below)"
         required: true
         default: "vless+vmess+trojan"
         type: choice
         options:
           - vless+vmess+trojan
-          - vless+vmess+trojan+hysteria2
+          - vless+vmess+trojan+hysteria2+ss
           - ALL
           - vless
           - vmess
           - trojan
           - hysteria2
-          - tuic
+          - ss
           - wireguard
           - CUSTOM
       protocols:
@@ -27,21 +27,26 @@ on:
       quantity:
         description: "Configs PER protocol"
         required: true
-        default: "60"
+        default: "100"
         type: string
-      ip_policy:
-        description: "ip_prefer = CF first then original | ip_only = CF only | ip_off = ignore IP"
-        required: true
-        default: "ip_prefer"
-        type: choice
-        options: [ip_prefer, ip_only, ip_off]
       custom_address:
-        description: "Custom IP - vless/vmess/trojan ONLY, never other protocols"
+        description: "Custom IP - trio ONLY, and ONLY IP-verified configs will ship"
         required: false
         default: "104.16.252.55"
         type: string
+      longevity:
+        description: "Age evidence - applies ONLY to hysteria2 + shadowsocks"
+        required: true
+        default: "off"
+        type: choice
+        options: ["off", "on"]
+      min_age_days:
+        description: "Min age when longevity=on (hysteria2/ss only)"
+        required: true
+        default: "30"
+        type: string
       min_kbs:
-        description: "Bandwidth floor KB/s (60 = good. Lower only if desperate)"
+        description: "KB/s for GOLD badge (does NOT block shipping)"
         required: true
         default: "60"
         type: string
@@ -105,29 +110,32 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUNDLE: ${{ github.event.inputs.bundle || 'vless+vmess+trojan' }}
           PROTOCOLS: ${{ github.event.inputs.protocols }}
-          QUANTITY: ${{ github.event.inputs.quantity || '60' }}
-          IPPOL: ${{ github.event.inputs.ip_policy || 'ip_prefer' }}
+          QUANTITY: ${{ github.event.inputs.quantity || '100' }}
           ADDR: ${{ github.event.inputs.custom_address }}
+          LONGEV: ${{ github.event.inputs.longevity || 'off' }}
+          MINAGE: ${{ github.event.inputs.min_age_days || '30' }}
           MINKBS: ${{ github.event.inputs.min_kbs || '60' }}
           COUNTRY: ${{ github.event.inputs.country_code || github.event.inputs.country || 'any' }}
           ZPASS: ${{ github.event.inputs.zip_password }}
         run: |
+          LG=""
+          if [ "$LONGEV" = "on" ]; then LG="--longevity"; fi
           python nodehunt.py \
             --bundle "$BUNDLE" --protocols "$PROTOCOLS" \
-            --top "$QUANTITY" --ip-policy "$IPPOL" \
-            --custom-address "$ADDR" --min-kbs "$MINKBS" \
+            --top "$QUANTITY" --custom-address "$ADDR" \
+            --min-kbs "$MINKBS" --min-age-days "$MINAGE" \
             --country "$COUNTRY" --zip-password "$ZPASS" \
             --out-dir out --ledger ledger/seen.tsv \
             --max-repos 1200 --files-per-repo 12 \
             --harvest-mb 1200 --harvest-minutes 25 \
             --max-age-days 730 --discover 1200 \
-            --tm-files 70 --tm-minutes 12 \
-            --screen-minutes 45 --screen-per-proto 6000 \
+            --tm-files 60 --tm-minutes 10 \
+            --screen-minutes 45 --screen-per-proto 7000 \
             --batch 150 --concurrency 120 --timeout 2500 \
-            --rounds-final 3 --confirm-rounds 2 --max-retries 3 \
+            --rounds-final 3 --max-retries 3 \
             --speed-timeout 6000 --speed-conc 64 \
             --wg-batch 25 --wg-rounds 3 \
-            --max-minutes 160
+            --max-minutes 160 $LG
 
       - name: Save into repo
         if: always()
