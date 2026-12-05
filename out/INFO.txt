@@ -1,28 +1,18 @@
-LONGEVITY SESSION 2026-12-05 12:42 UTC
+LONGEVITY SESSION 2026-12-05 13:03 UTC
 Target 100 per protocol | strictness any | min-age 30d | country Any
 Custom address: 104.16.252.55  (applies ONLY to vless/vmess/trojan)
 Transport: WebSocket only for vless/vmess/trojan. httpupgrade removed.
 Engine self-test: FAILED | supported: anytls, http, hysteria, hysteria2, socks, ss, trojan, tuic, vless, vmess, wireguard
-Zip: LONGEVITY_VMESS-SS-HYSTERIA2-TUIC-ANYTLS_GLOBAL_161CFG_IP-104-16-252-55_20261205-1242.zip (plain)
+Zip: LONGEVITY_VMESS-HYSTERIA2_GLOBAL_64CFG_IP-104-16-252-55_20261205-1303.zip (plain)
 
 RESULTS
 -------
 vless       shipped   0  >=30d   0  0d   0  viaIP   0  best -
-vmess       shipped   1  >=30d   0  0d   0  viaIP   1  best 291 ms
-            built 3 -> reparsed 3 -> reachable 3 -> lat 2 -> dl 3 -> gold 2 -> confirmed 1 (retries 1, dropped 1)
+vmess       shipped   2  >=30d   0  0d   0  viaIP   2  best 774 ms
+            built 2 -> reparsed 2 -> reachable 2 -> lat 2 -> dl 2 -> gold 2 -> confirmed 2 (retries 0, dropped 0)
 trojan      shipped   0  >=30d   0  0d   0  viaIP   0  best -
-ss          shipped 100  >=30d 100  0d   0  viaIP   0  best 89 ms
-            built 254 -> reparsed 254 -> reachable 254 -> lat 234 -> dl 221 -> gold 180 -> confirmed 0 (retries 74, dropped 0)
-hysteria2   shipped  56  >=30d  29  0d   0  viaIP   0  best 240 ms
-            built 67 -> reparsed 67 -> reachable 67 -> lat 66 -> dl 62 -> gold 57 -> confirmed 56 (retries 8, dropped 1)
-hysteria    shipped   0  >=30d   0  0d   0  viaIP   0  best -
-            built 27 -> reparsed 27 -> reachable 27 -> lat 0 -> dl 0 -> gold 0 -> confirmed 0 (retries 18, dropped 0)
-tuic        shipped   1  >=30d   1  0d   0  viaIP   0  best 276 ms
-            built 1 -> reparsed 1 -> reachable 1 -> lat 1 -> dl 1 -> gold 1 -> confirmed 1 (retries 0, dropped 0)
-anytls      shipped   3  >=30d   0  0d   0  viaIP   0  best 927 ms
-            built 4 -> reparsed 4 -> reachable 4 -> lat 4 -> dl 4 -> gold 4 -> confirmed 3 (retries 0, dropped 1)
-wireguard   shipped   0  >=30d   0  0d   0  viaIP   0  best -
-            built 9 -> reparsed 9 -> reachable 9 -> lat 0 -> dl 0 -> gold 0 -> confirmed 0 (retries 6, dropped 0)
+hysteria2   shipped  62  >=30d  34  0d   0  viaIP   0  best 192 ms
+            built 84 -> reparsed 84 -> reachable 84 -> lat 78 -> dl 77 -> gold 65 -> confirmed 62 (retries 14, dropped 3)
 
 NAME FORMAT
 -----------
