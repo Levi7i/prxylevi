@@ -1,0 +1,51 @@
+LONGEVITY SESSION 2026-12-05 12:42 UTC
+Target 100 per protocol | strictness any | min-age 30d | country Any
+Custom address: 104.16.252.55  (applies ONLY to vless/vmess/trojan)
+Transport: WebSocket only for vless/vmess/trojan. httpupgrade removed.
+Engine self-test: FAILED | supported: anytls, http, hysteria, hysteria2, socks, ss, trojan, tuic, vless, vmess, wireguard
+Zip: LONGEVITY_VMESS-SS-HYSTERIA2-TUIC-ANYTLS_GLOBAL_161CFG_IP-104-16-252-55_20261205-1242.zip (plain)
+
+RESULTS
+-------
+vless       shipped   0  >=30d   0  0d   0  viaIP   0  best -
+vmess       shipped   1  >=30d   0  0d   0  viaIP   1  best 291 ms
+            built 3 -> reparsed 3 -> reachable 3 -> lat 2 -> dl 3 -> gold 2 -> confirmed 1 (retries 1, dropped 1)
+trojan      shipped   0  >=30d   0  0d   0  viaIP   0  best -
+ss          shipped 100  >=30d 100  0d   0  viaIP   0  best 89 ms
+            built 254 -> reparsed 254 -> reachable 254 -> lat 234 -> dl 221 -> gold 180 -> confirmed 0 (retries 74, dropped 0)
+hysteria2   shipped  56  >=30d  29  0d   0  viaIP   0  best 240 ms
+            built 67 -> reparsed 67 -> reachable 67 -> lat 66 -> dl 62 -> gold 57 -> confirmed 56 (retries 8, dropped 1)
+hysteria    shipped   0  >=30d   0  0d   0  viaIP   0  best -
+            built 27 -> reparsed 27 -> reachable 27 -> lat 0 -> dl 0 -> gold 0 -> confirmed 0 (retries 18, dropped 0)
+tuic        shipped   1  >=30d   1  0d   0  viaIP   0  best 276 ms
+            built 1 -> reparsed 1 -> reachable 1 -> lat 1 -> dl 1 -> gold 1 -> confirmed 1 (retries 0, dropped 0)
+anytls      shipped   3  >=30d   0  0d   0  viaIP   0  best 927 ms
+            built 4 -> reparsed 4 -> reachable 4 -> lat 4 -> dl 4 -> gold 4 -> confirmed 3 (retries 0, dropped 1)
+wireguard   shipped   0  >=30d   0  0d   0  viaIP   0  best -
+            built 9 -> reparsed 9 -> reachable 9 -> lat 0 -> dl 0 -> gold 0 -> confirmed 0 (retries 6, dropped 0)
+
+NAME FORMAT
+-----------
+  <flag> <age>d GOLD <latency>ms      e.g.  🇩🇪 47d GOLD 38ms
+
+AGE EVIDENCE
+------------
+Fingerprints were matched against git snapshots taken 3/7/14/30/45/60/90
+days ago, plus a cross-run ledger. Age = how long the config has been
+PUBLISHED and still live now. It is not a claim of continuous uptime.
+0d means no history evidence: live and GOLD, but unproven durability.
+Only appears when strictness=fill.
+
+QUALITY
+-------
+GOLD = stable across 3 rounds AND a real 256 KB download >= 60 KB/s.
+Every link was rebuilt, re-parsed, tested through its shipped address,
+then rechecked in a separate confirmation pass before export.
+Custom-IP mode ships ONLY configs verified through that address.
+Shortfalls are never padded with default-address configs.
+
+FILES
+-----
+  ALL_<protocol>.txt   bulk import, one config per line
+  <protocol>/NNN_...   one config per file
+  WireGuard files are plain INI text; rename .txt to .conf if needed.

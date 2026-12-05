@@ -1,0 +1,3 @@
+anytls://2902c46c8493@er8u54dh.df6h451rh.xin:443?insecure=1&sni=px.ads.linkedin.com#%F0%9F%87%B9%F0%9F%87%BC%207d%20GOLD%20927ms
+anytls://2902c46c8493@ibsdsf.df6h451rh.xin:443?sni=docs.microsoft.com&insecure=1&udp=1#%F0%9F%87%AD%F0%9F%87%B0%207d%20GOLD%20392ms
+anytls://0324fbc29561@5641sdds.df6h451rh.xin:443?security=tls&type=tcp&packetEncoding=none&allowInsecure=1&sni=images.ctfassets.net&insecure=1&udp=1#%F0%9F%87%AD%F0%9F%87%B0%207d%20GOLD%20408ms
