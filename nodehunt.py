@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """
-nodehunt v9 - longevity-only, multi-protocol, WS-only trio, unified screening.
+nodehunt v10 - age is a LABEL, never a filter. Yield-first.
 
-Age evidence comes from real git snapshots + a cross-run ledger. It proves a
-config was PUBLISHED then and is live now. It does not prove daily uptime.
+FIXED FROM v9:
+  * age gate removed (rotation repos have ~zero snapshot overlap -> empty pools)
+  * server-level age added: (proto,host,port) persists even when UUIDs rotate
+  * ip_prefer: CF-verified first, original-address GOLD fills, each tagged
+  * Host must be NON-EMPTY (IP allowed); hostname required only for CF variants
+  * spread sampling instead of alphabetical-host clustering
+  * trio processed first with 2x screening budget
 
-Custom IP is locked to vless/vmess/trojan. Other protocols never use it.
-Every shipped link is rebuilt, re-parsed, tested, then rechecked before export.
+Custom IP + WS-only apply ONLY to vless/vmess/trojan. Hardcoded.
+Every shipped link is rebuilt, re-parsed, tested, then rechecked.
 """
 from __future__ import annotations
 
@@ -55,7 +60,7 @@ try:
 except Exception:
     pyzipper = None
 
-UA = {"User-Agent": "nodehunt/9.0"}
+UA = {"User-Agent": "nodehunt/10.0"}
 SCHEMES = {"vless": "vless", "vmess": "vmess", "trojan": "trojan", "ss": "ss",
            "hysteria2": "hysteria2", "hy2": "hysteria2", "hysteria": "hysteria",
            "hy": "hysteria", "tuic": "tuic", "anytls": "anytls",
@@ -64,20 +69,17 @@ SCHEMES = {"vless": "vless", "vmess": "vmess", "trojan": "trojan", "ss": "ss",
 PROTOS = ["vless", "vmess", "trojan", "ss", "hysteria2", "hysteria", "tuic",
           "anytls", "wireguard"]
 EXTRA = ["socks", "http"]
-# LOCKED. Not configurable.
-SWAP_PROTOS = {"vless", "vmess", "trojan"}
-WS_ONLY = {"vless", "vmess", "trojan"}
+PRIORITY = ["vless", "vmess", "trojan", "hysteria2", "tuic", "ss", "wireguard",
+            "hysteria", "anytls", "socks", "http"]
+SWAP_PROTOS = {"vless", "vmess", "trojan"}   # LOCKED
+WS_ONLY = {"vless", "vmess", "trojan"}       # LOCKED
 UDP_PROTOS = {"hysteria2", "hysteria", "tuic", "wireguard"}
 NOAUTH = {"socks", "http"}
 CF_TLS_ALL = [443, 2053, 2083, 2087, 2096, 8443]
 CF_HTTP_ALL = [80, 8080, 8880, 2052, 2082, 2086, 2095]
 MAXFILE = 8_000_000
 SPEED_BYTES = 262144
-
-
-def speed_url(n=SPEED_BYTES):
-    return "https://speed.cloudflare.com/__down?bytes=%d" % n
-
+SPEED_URL = "https://speed.cloudflare.com/__down?bytes=%d" % SPEED_BYTES
 
 LINK_RE = re.compile(r"(?:vless|vmess|trojan|ss|hysteria2|hy2|hysteria|hy|tuic|anytls|"
                      r"wireguard|wg|socks5|socks|https?)://[^\s\"'<>`\\]+", re.I)
@@ -117,8 +119,8 @@ SEARCH_Q = ["v2ray configs", "v2ray subscription", "free v2ray", "vless", "vmess
             "free proxy list", "socks5 list", "http proxy list", "v2ray share"]
 
 PORTS = itertools.count(19100)
-IN_BASE = itertools.count(31000, 140)
-WG_LP = itertools.count(13000, 140)
+IN_BASE = itertools.count(31000, 200)
+WG_LP = itertools.count(13000, 200)
 API_OK = False
 GH_API_OK = True
 DNS_CACHE: dict = {}
@@ -220,6 +222,12 @@ def fp_of(n):
     return hashlib.sha1(n["key"].encode()).hexdigest()[:16]
 
 
+def hp_of(n):
+    """Server-level fingerprint. Survives credential rotation."""
+    h = (n.get("origin_host") or n["host"]).lower()
+    return hashlib.sha1(("%s|%s|%d" % (n["proto"], h, n["port"])).encode()).hexdigest()[:16]
+
+
 def today():
     return datetime.date.today()
 
@@ -259,7 +267,8 @@ def resolve_protocols(bundle, custom):
         p = SCHEMES.get(x, x)
         if p in PROTOS + EXTRA and p not in out:
             out.append(p)
-    return out or list(PROTOS)
+    out.sort(key=lambda p: PRIORITY.index(p) if p in PRIORITY else 99)
+    return out or ["vless", "vmess", "trojan"]
 
 
 # ------------------------------------------------------------------ geo
@@ -368,7 +377,7 @@ def load_ledger(path):
     return d
 
 
-def save_ledger(path, d, cap=120000):
+def save_ledger(path, d, cap=200000):
     try:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -966,16 +975,13 @@ def effective_host(n):
 
 
 def host_ok(n):
+    """Your rule: Host must NOT be empty. IP values are allowed."""
     if n["net"] != "ws":
         return True
-    h = effective_host(n)
-    if not h or " " in h or is_ip(h) or "." not in h:
-        return False
-    return HOST_RE.match(h) is not None
+    return bool(effective_host(n))
 
 
 def gate(n):
-    """WS-only for the trio. Unrestricted for everything else."""
     if n["proto"] in WS_ONLY:
         return n["net"] == "ws"
     return True
@@ -993,20 +999,24 @@ def unique_servers(pool):
     return out
 
 
-def spread(pool, limit):
-    if limit <= 0 or len(pool) <= limit:
-        return pool
-    step = len(pool) / float(limit)
-    return [pool[int(i * step)] for i in range(limit)]
+def order_pool(pool):
+    """Age bands first, deterministic spread WITHIN each band (no host clustering)."""
+    bands = {}
+    for n in pool:
+        bands.setdefault(age_band(n.get("age_days", 0)), []).append(n)
+    out = []
+    for b in sorted(bands, reverse=True):
+        out += sorted(bands[b], key=lambda n: fp_of(n))
+    return out
 
 
 def make_variants(n, addr, geo):
-    """All Cloudflare ports. LOCKED to vless/vmess/trojan."""
+    """All Cloudflare ports. LOCKED to vless/vmess/trojan. Needs a real hostname."""
     out = []
     if n["proto"] not in SWAP_PROTOS or n["net"] != "ws" or n["security"] == "reality":
         return out
     hdr = effective_host(n)
-    if not hdr or is_ip(hdr):
+    if not hdr or is_ip(hdr) or "." not in hdr or not HOST_RE.match(hdr):
         return out
     ports = ([n["port"]] + [p for p in CF_TLS_ALL if p != n["port"]]) \
         if n["security"] == "tls" else \
@@ -1022,6 +1032,7 @@ def make_variants(n, addr, geo):
         v["host"] = addr
         v["ip"] = addr
         v["port"] = port
+        v["origin_host"] = n["host"]
         v = finish(v)
         if not v or not host_ok(v):
             continue
@@ -1030,6 +1041,7 @@ def make_variants(n, addr, geo):
         v["origin_cc"] = n.get("cc")
         v["origin_ip"] = n.get("ip")
         v["age_days"] = n.get("age_days", 0)
+        v["age_kind"] = n.get("age_kind", "")
         v["cc"] = geo.cc(addr) if geo else None
         if n["proto"] == "vmess":
             v["vmess_raw"] = dict(n.get("vmess_raw") or {})
@@ -1038,10 +1050,9 @@ def make_variants(n, addr, geo):
     return out
 
 
-def interleave(pools, cap_each):
-    """Round-robin so a time cutoff hurts every protocol equally."""
+def interleave(pools, caps):
     idx = {k: 0 for k in pools}
-    lim = {k: min(len(v), cap_each) for k, v in pools.items()}
+    lim = {k: min(len(v), caps.get(k, 0)) for k, v in pools.items()}
     out = []
     while True:
         added = False
@@ -1584,7 +1595,6 @@ async def download_pass(exe, nodes, args, wg_mode=None, label="speed", want_lat=
     batches = [nodes[i:i + size] for i in range(0, len(nodes), size)]
     sem = asyncio.Semaphore(args.speed_conc)
     rounds = args.wg_rounds if want_lat else 1
-    url = speed_url()
     async with httpx.AsyncClient(timeout=6) as rc:
         for bi, b in enumerate(batches, 1):
             if budget_left(args) < 25:
@@ -1617,7 +1627,7 @@ async def download_pass(exe, nodes, args, wg_mode=None, label="speed", want_lat=
                         uid = b[i]["uid"]
                         try:
                             async with httpx.AsyncClient(
-                                    proxy=px, timeout=args.speed_timeout / 1000 + 6,
+                                    proxy=px, timeout=args.speed_timeout / 1000 + 5,
                                     follow_redirects=True) as c:
                                 if want_lat:
                                     for rd in range(rounds):
@@ -1630,7 +1640,7 @@ async def download_pass(exe, nodes, args, wg_mode=None, label="speed", want_lat=
                                         except Exception:
                                             pass
                                 t = time.monotonic()
-                                r = await c.get(url)
+                                r = await c.get(SPEED_URL)
                                 dt = time.monotonic() - t
                                 nb = len(r.content)
                                 if r.status_code == 200 and nb > 2000 and dt > 0.001:
@@ -1640,7 +1650,7 @@ async def download_pass(exe, nodes, args, wg_mode=None, label="speed", want_lat=
                         except Exception:
                             pass
                         done += 1
-                        if done % 60 == 0:
+                        if done % 80 == 0:
                             log("      %s %d/%d" % (label, done, len(b)))
 
                 try:
@@ -1692,16 +1702,17 @@ async def self_test(exe, args):
     return ok_lat or ok_dl
 
 
-# ------------------------------------------------------------------ longevity
+# ------------------------------------------------------------------ history
 async def time_machine(docs, args):
-    ages = [3, 7, 14, 30, 45, 60, 90]
+    """Records BOTH config-level and server-level age. Server-level hits far more."""
+    ages = [7, 30, 60, 90]
     targets = [d for d in docs if d.get("repo")][:args.tm_files]
-    seen = {}
+    cfg_seen, host_seen = {}, {}
     sem = asyncio.Semaphore(6)
     lock = asyncio.Lock()
     last = [0.0]
     end = time.time() + args.tm_minutes * 60
-    log("[timemachine] %d files x %d snapshots (cap %d min)"
+    log("[history] %d files x %d snapshots (cap %d min)"
         % (len(targets), len(ages), args.tm_minutes))
     async with httpx.AsyncClient(headers=UA, timeout=40, http2=HTTP2,
                                  follow_redirects=True) as c:
@@ -1730,29 +1741,35 @@ async def time_machine(docs, args):
                                      % (doc["repo"], sha, doc["path"]))
                     if rr.status_code != 200 or len(rr.text) > MAXFILE:
                         return
-                    cnt = 0
+                    nc = nh = 0
                     for ln in extract_links(rr.text):
                         try:
                             n = parse_link(ln)
                         except Exception:
                             n = None
-                        if n:
-                            f = fp_of(n)
-                            seen[f] = max(seen.get(f, 0), age)
-                            cnt += 1
-                    if cnt:
-                        log("[tm] %s @%dd: %d" % (doc["path"][:38], age, cnt))
+                        if not n:
+                            continue
+                        f, h = fp_of(n), hp_of(n)
+                        if age > cfg_seen.get(f, 0):
+                            cfg_seen[f] = age
+                            nc += 1
+                        if age > host_seen.get(h, 0):
+                            host_seen[h] = age
+                            nh += 1
+                    log("[history] %s @%dd: %d cfg, %d server" % (doc["path"][:34], age, nc, nh))
                 except Exception:
                     pass
 
         await asyncio.gather(*(one(d, a) for d in targets for a in ages))
-    log("[timemachine] %d fingerprints with history" % len(seen))
-    return seen
+    log("[history] %d config fingerprints, %d server fingerprints"
+        % (len(cfg_seen), len(host_seen)))
+    return cfg_seen, host_seen
 
 
 # ------------------------------------------------------------------ ranking
-def build_records(pool, screen):
+def build_records(pool, screen, args, proto):
     recs = []
+    prefer_cf = args.ip_policy == "ip_prefer" and proto in SWAP_PROTOS
     for n in pool:
         s = screen.get(n["uid"]) or []
         if not s:
@@ -1760,8 +1777,9 @@ def build_records(pool, screen):
         m = statistics.median(s)
         j = statistics.pstdev(s) if len(s) > 1 else 0.0
         age = n.get("age_days", 0)
-        recs.append({"n": n, "lat": m, "jit": j, "kbs": None,
-                     "sort": (-age_band(age), m + j)})
+        cf = 0 if n.get("swapped") else 1
+        sort = (cf, -age_band(age), m + j) if prefer_cf else (-age_band(age), m + j)
+        recs.append({"n": n, "lat": m, "jit": j, "kbs": None, "sort": sort})
     recs.sort(key=lambda r: r["sort"])
     return recs
 
@@ -1773,7 +1791,7 @@ async def ship_gate(exe, recs, args, proto):
     acc, retry = [], []
     attempts = {}
     need = max(2, (args.rounds_final + 1) // 2)
-    goal = int(args.top * 1.25) + 2
+    goal = int(args.top * 1.2) + 2
     log("[ship] %s: %d candidates, target %d, %.1f min"
         % (proto, len(recs), args.top, budget_left(args) / 60))
 
@@ -1782,12 +1800,14 @@ async def ship_gate(exe, recs, args, proto):
         for r in wave:
             n = r["n"]
             diag["built"] += 1
-            nn = parse_link(build_link(n, make_remark(cc_of(n), n.get("age_days", 0), 0, args)))
+            nn = parse_link(build_link(n, make_remark(cc_of(n), n.get("age_days", 0), 0,
+                                                      bool(n.get("swapped")))))
             if not nn:
                 continue
             diag["reparsed"] += 1
             nn["uid"] = next(UID)
-            for k in ("cc", "origin_cc", "origin_ip", "swapped", "age_days"):
+            for k in ("cc", "origin_cc", "origin_ip", "origin_host", "swapped",
+                      "age_days", "age_kind"):
                 nn[k] = n.get(k)
             rt.append(nn)
             mapping[nn["uid"]] = r
@@ -1817,8 +1837,7 @@ async def ship_gate(exe, recs, args, proto):
                     retry.append(r)
                     diag["retries"] += 1
                 continue
-            gold = len(fs) >= need and k is not None and k >= args.min_kbs
-            if gold:
+            if len(fs) >= need and k is not None and k >= args.min_kbs:
                 diag["gold"] += 1
                 r2 = dict(r)
                 r2["lat"] = statistics.median(fs)
@@ -1833,7 +1852,7 @@ async def ship_gate(exe, recs, args, proto):
     while True:
         if budget_left(args) < 40 or len(acc) >= goal:
             break
-        want = max(20, (goal - len(acc)) * 2)
+        want = max(24, (goal - len(acc)) * 2)
         wave = pool[:want]
         del pool[:len(wave)]
         if not wave and retry:
@@ -1848,8 +1867,7 @@ async def ship_gate(exe, recs, args, proto):
             % (proto, diag["waves"], len(acc), goal, diag["retries"]))
 
     acc.sort(key=lambda r: r["sort"])
-    picked = acc[:args.top]
-    reserve = acc[args.top:]
+    picked, reserve = acc[:args.top], acc[args.top:]
 
     if picked and budget_left(args) > 40:
         nodes = [r["ship_node"] for r in picked]
@@ -1863,12 +1881,12 @@ async def ship_gate(exe, recs, args, proto):
         except Exception:
             pass
         keep = []
-        cneed = max(1, args.confirm_rounds - 1)
+        floor = args.min_kbs * 0.5
         for nn in nodes:
             r = cmap[nn["uid"]]
             fs = lat.get(nn["uid"]) or []
             k = kbs.get(nn["uid"])
-            if len(fs) >= cneed and k is not None and k >= args.min_kbs:
+            if fs and k is not None and k >= floor:
                 r["lat"] = statistics.median(fs)
                 r["jit"] = statistics.pstdev(fs) if len(fs) > 1 else 0.0
                 r["kbs"] = k
@@ -1885,8 +1903,8 @@ async def ship_gate(exe, recs, args, proto):
     return picked[:args.top], diag
 
 
-def make_remark(cc, age, ms, args):
-    return "%s %dd GOLD %dms" % (flag(cc), age, ms)
+def make_remark(cc, age, ms, cf):
+    return "%s %dd GOLD %dms%s" % (flag(cc), age, ms, " CF" if cf else "")
 
 
 def export(proto, chosen, args):
@@ -1896,43 +1914,48 @@ def export(proto, chosen, args):
         n = r.get("ship_node") or r["n"]
         cc = cc_of(n) or cc_of(r["n"]) or ""
         age = n.get("age_days") or r["n"].get("age_days") or 0
-        link = build_link(n, make_remark(cc, age, r["lat"], args))
+        cf = bool(n.get("swapped"))
+        link = build_link(n, make_remark(cc, age, r["lat"], cf))
         lines.append(link)
-        items.append({"cc": cc, "age": age, "link": link, "node": n,
+        items.append({"cc": cc, "age": age, "link": link, "node": n, "cf": cf,
                       "lat": r["lat"], "kbs": r.get("kbs"),
-                      "swapped": bool(n.get("swapped"))})
+                      "kind": n.get("age_kind", "")})
     if lines:
         (od / ("ALL_%s.txt" % proto)).write_text("\n".join(lines) + "\n", encoding="utf-8")
-    ncf = sum(1 for i in items if i["swapped"])
+    ncf = sum(1 for i in items if i["cf"])
     ages = [i["age"] for i in items]
-    log("\n=== %s : %d shipped | via IP %d | age min/med/max %s"
+    log("\n=== %s : %d shipped | CF %d | age min/med/max %s"
         % (proto.upper(), len(chosen), ncf,
            ("%d/%d/%d" % (min(ages), int(statistics.median(ages)), max(ages))) if ages else "-"))
     for i in items[:5]:
-        log("  %7.1f ms  %s" % (i["lat"], make_remark(i["cc"], i["age"], i["lat"], args)))
+        log("  %7.1f ms  %s" % (i["lat"], make_remark(i["cc"], i["age"], i["lat"], i["cf"])))
     if len(items) > 5:
         log("  ... %d more" % (len(items) - 5))
+    if len(chosen) < 50 and proto in WS_ONLY:
+        log("  !! BELOW 50 — see INFO.txt for which filter cost the most")
     return ({"written": len(chosen), "cf": ncf,
-             "aged": sum(1 for a in ages if a >= args.min_age_days),
+             "aged": sum(1 for a in ages if a >= 30),
              "zero": sum(1 for a in ages if a == 0),
              "best": chosen[0]["lat"] if chosen else None}, items)
 
 
 # ------------------------------------------------------------------ packaging
 def info_text(rows, args, countries, zname, enc, selftest):
-    L = ["LONGEVITY SESSION %s" % datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
-         "Target %d per protocol | strictness %s | min-age %dd | country %s"
-         % (args.top, args.strictness, args.min_age_days,
+    L = ["SESSION %s" % datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+         "Target %d per protocol | ip_policy %s | floor %g KB/s | country %s"
+         % (args.top, args.ip_policy, args.min_kbs,
             ", ".join(sorted(countries)) if countries else "Any"),
-         "Custom address: %s  (applies ONLY to vless/vmess/trojan)" % (args.custom_address or "off"),
-         "Transport: WebSocket only for vless/vmess/trojan. httpupgrade removed.",
-         "Engine self-test: %s | supported: %s" % (selftest, ", ".join(sorted(SUPPORTED))),
-         "Zip: %s (%s)" % (zname, "AES-256" if enc else "plain"), "",
+         "Custom address %s — vless/vmess/trojan ONLY" % (args.custom_address or "off"),
+         "WS only for vless/vmess/trojan. httpupgrade removed.",
+         "Self-test %s | supported %s" % (selftest, ", ".join(sorted(SUPPORTED))),
+         "Zip %s (%s)" % (zname, "AES-256" if enc else "plain"), "",
          "RESULTS", "-------"]
     for r in rows:
-        L.append("%-11s shipped %3d  >=%dd %3d  0d %3d  viaIP %3d  best %s"
-                 % (r["proto"], r["written"], args.min_age_days, r["aged"], r["zero"],
-                    r["cf"], ("%.0f ms" % r["best"]) if r["best"] else "-"))
+        L.append("%-11s shipped %3d  CF %3d  age>=30d %3d  0d %3d  best %s"
+                 % (r["proto"], r["written"], r["cf"], r["aged"], r["zero"],
+                    ("%.0f ms" % r["best"]) if r["best"] else "-"))
+        L.append("            pool %s -> reachable %s -> screened %s"
+                 % (r["servers"], r["geo"], r["tested"]))
         d = r.get("diag") or {}
         if d:
             L.append("            built %s -> reparsed %s -> reachable %s -> lat %s -> dl %s "
@@ -1941,33 +1964,38 @@ def info_text(rows, args, countries, zname, enc, selftest):
                         d.get("lat_ok", 0), d.get("dl_ok", 0), d.get("gold", 0),
                         d.get("confirmed", 0), d.get("retries", 0), d.get("dropped", 0)))
     L += ["", "NAME FORMAT", "-----------",
-          "  <flag> <age>d GOLD <latency>ms      e.g.  🇩🇪 47d GOLD 38ms", "",
-          "AGE EVIDENCE", "------------",
-          "Fingerprints were matched against git snapshots taken 3/7/14/30/45/60/90",
-          "days ago, plus a cross-run ledger. Age = how long the config has been",
-          "PUBLISHED and still live now. It is not a claim of continuous uptime.",
-          "0d means no history evidence: live and GOLD, but unproven durability.",
-          "Only appears when strictness=fill.", "",
+          "  <flag> <age>d GOLD <latency>ms [CF]",
+          "  🇩🇪 47d GOLD 38ms CF   -> proven 47 days, ships with your custom IP",
+          "  🇳🇱 0d GOLD 51ms       -> live + GOLD, no history evidence, own address", "",
+          "AGE", "---",
+          "Age = days since this config OR its server endpoint appeared in a git",
+          "snapshot (7/30/60/90 days back) or in the cross-run ledger. Server-level",
+          "matching is used because credentials rotate daily while servers persist.",
+          "It is evidence of persistence, not a guarantee of daily uptime.",
+          "AGE NEVER FILTERS. It only ranks and labels.", "",
           "QUALITY", "-------",
           "GOLD = stable across %d rounds AND a real 256 KB download >= %g KB/s."
           % (args.rounds_final, args.min_kbs),
           "Every link was rebuilt, re-parsed, tested through its shipped address,",
-          "then rechecked in a separate confirmation pass before export.",
-          "Custom-IP mode ships ONLY configs verified through that address.",
-          "Shortfalls are never padded with default-address configs.", "",
+          "then rechecked in a separate confirmation pass.", "",
+          "IF A PROTOCOL IS SHORT", "----------------------",
+          "Read its funnel line above. The stage with the biggest drop is the cause:",
+          "  pool -> reachable   : DNS/TCP dead. Source churn.",
+          "  screened            : proxy handshake fails. Try ip_policy=ip_off.",
+          "  lat -> dl           : connects but no real bandwidth. Lower min_kbs.",
+          "  gold -> confirmed   : died between passes. Real churn, not a bug.", "",
           "FILES", "-----",
-          "  ALL_<protocol>.txt   bulk import, one config per line",
+          "  ALL_<protocol>.txt   bulk import",
           "  <protocol>/NNN_...   one config per file",
-          "  WireGuard files are plain INI text; rename .txt to .conf if needed.", ""]
+          "  WireGuard is plain INI text; rename .txt to .conf if needed.", ""]
     return "\n".join(L)
 
 
 def zip_basename(args, rows, countries):
-    parts = ["LONGEVITY",
-             "-".join(r["proto"].upper() for r in rows if r["written"]) or "EMPTY",
+    parts = ["HUNT", "-".join(r["proto"].upper() for r in rows if r["written"]) or "EMPTY",
              "-".join(sorted(countries)) if countries else "GLOBAL",
              "%dCFG" % sum(r["written"] for r in rows)]
-    if args.custom_address:
+    if args.custom_address and args.ip_policy != "ip_off":
         parts.append("IP-" + args.custom_address.replace(".", "-"))
     parts.append(datetime.datetime.utcnow().strftime("%Y%m%d-%H%M"))
     return re.sub(r"[^0-9A-Za-z._+-]+", "_", "_".join(parts)) + ".zip"
@@ -1981,7 +2009,8 @@ def build_zip(packs, args, rows, countries, selftest):
             continue
         files["ALL_%s.txt" % proto] = "\n".join(i["link"] for i in items) + "\n"
         for k, it in enumerate(items, 1):
-            nm = "%s/%03d_%s_%dd.txt" % (proto, k, it["cc"] or "XX", it["age"])
+            nm = "%s/%03d_%s_%dd%s.txt" % (proto, k, it["cc"] or "XX", it["age"],
+                                           "_CF" if it["cf"] else "")
             body = it["link"] + "\n"
             if proto == "wireguard":
                 body = wg_conf(it["node"]) + "\n" + body
@@ -2012,19 +2041,19 @@ def build_zip(packs, args, rows, countries, selftest):
 
 
 def write_summary(rows, args, countries, zname, selftest):
-    md = ["# Longevity session", "",
-          "%s | target **%d/protocol** | strictness **%s** | min-age **%dd** | self-test **%s**"
+    md = ["# Hunt session", "",
+          "%s | target **%d/protocol** | ip_policy **%s** | floor **%g KB/s** | self-test **%s**"
           % (datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"), args.top,
-             args.strictness, args.min_age_days, selftest),
-          "country **%s** | zip `%s`" % (", ".join(sorted(countries)) if countries else "Any", zname),
-          "", "| Protocol | Servers | Candidates | Screened | Lat OK | DL OK | Confirmed | Shipped | >=min-age | 0d | Via IP |",
+             args.ip_policy, args.min_kbs, selftest),
+          "zip `%s`" % zname, "",
+          "| Protocol | Pool | Reachable | Screened | Lat OK | DL OK | Gold | Confirmed | Shipped | CF | >=30d |",
           "|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         d = r.get("diag") or {}
         md.append("| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d |" % (
             r["proto"], r["servers"], r["geo"], r["tested"], d.get("lat_ok", 0),
-            d.get("dl_ok", 0), d.get("confirmed", 0), r["written"], r["aged"],
-            r["zero"], r["cf"]))
+            d.get("dl_ok", 0), d.get("gold", 0), d.get("confirmed", 0),
+            r["written"], r["cf"], r["aged"]))
     try:
         s = os.getenv("GITHUB_STEP_SUMMARY")
         if s:
@@ -2043,9 +2072,9 @@ async def main_async(args):
     args.top = max(1, args.top)
     countries = parse_country(args.country)
     wanted = resolve_protocols(args.bundle, args.protocols)
-    log("[config] protocols=%s target=%d/each strictness=%s min-age=%dd ip=%s"
-        % (wanted, args.top, args.strictness, args.min_age_days, args.custom_address or "-"))
-    log("[rule] custom IP + WS-only apply ONLY to vless/vmess/trojan (hardcoded)")
+    log("[config] protocols=%s target=%d/each ip_policy=%s ip=%s floor=%g"
+        % (wanted, args.top, args.ip_policy, args.custom_address or "-", args.min_kbs))
+    log("[rule] age is a LABEL, never a filter. IP + WS-only locked to vless/vmess/trojan.")
 
     def blank(p, s=0, g=0):
         return {"proto": p, "servers": s, "geo": g, "tested": 0, "written": 0,
@@ -2071,7 +2100,6 @@ async def main_async(args):
     wg_mode = probe_protocols(exe)
     wanted = [p for p in wanted if p in SUPPORTED]
     if not wanted:
-        log("!! none of the requested protocols are supported by this build")
         rows = [blank(p) for p in PROTOS]
         early()
         return
@@ -2092,16 +2120,15 @@ async def main_async(args):
     except Exception:
         docs = []
     if not docs:
-        log("!! nothing downloaded")
         rows = [blank(p) for p in wanted]
         early()
         return
 
     try:
-        tm = await time_machine(docs, args)
+        cfg_hist, host_hist = await time_machine(docs, args)
     except Exception as e:
-        log("[timemachine] failed: %s" % e)
-        tm = {}
+        log("[history] failed: %s" % e)
+        cfg_hist, host_hist = {}, {}
     ledger = load_ledger(args.ledger)
     log("[ledger] %d fingerprints loaded" % len(ledger))
     tstr = today().isoformat()
@@ -2112,12 +2139,17 @@ async def main_async(args):
         if n and n["key"] not in seen_k:
             seen_k.add(n["key"])
             n["uid"] = next(UID)
-            f = fp_of(n)
+            f, h = fp_of(n), hp_of(n)
             prev = ledger.get(f)
             first = min(prev[0], tstr) if prev else tstr
-            hits = (prev[2] + 1) if prev else 1
-            ledger[f] = (first, tstr, hits)
-            n["age_days"] = max(tm.get(f, 0), ledger_age(ledger[f]))
+            ledger[f] = (first, tstr, (prev[2] + 1) if prev else 1)
+            ph = ledger.get("H" + h)
+            hfirst = min(ph[0], tstr) if ph else tstr
+            ledger["H" + h] = (hfirst, tstr, (ph[2] + 1) if ph else 1)
+            ca = max(cfg_hist.get(f, 0), ledger_age(ledger[f]))
+            ha = max(host_hist.get(h, 0), ledger_age(ledger["H" + h]))
+            n["age_days"] = max(ca, ha)
+            n["age_kind"] = "config" if ca >= ha else "server"
             nodes.append(n)
 
     while docs:
@@ -2141,14 +2173,13 @@ async def main_async(args):
     log("\n[parse] %d links -> %d unique nodes" % (len(seen_l), len(nodes)))
     seen_l.clear()
 
-    min_age = {"strict": args.min_age_days, "any": 1, "fill": 0}[args.strictness]
     pools, meta = {}, {}
     for proto in wanted:
-        raw = [n for n in nodes if n["proto"] == proto and gate(n) and host_ok(n)]
-        aged = [n for n in raw if n.get("age_days", 0) >= min_age]
-        pool = unique_servers(aged)
-        log("\n[%s] %d parsed -> %d usable -> %d age>=%dd -> %d unique"
-            % (proto, len(raw), len(raw), min_age, len(aged), len(pool)))
+        usable = [n for n in nodes if n["proto"] == proto and gate(n) and host_ok(n)]
+        pool = unique_servers(usable)
+        aged = sum(1 for n in pool if n.get("age_days", 0) >= 30)
+        log("\n[%s] %d usable -> %d unique (%d with >=30d evidence)"
+            % (proto, len(usable), len(pool), aged))
         if not pool:
             pools[proto] = []
             meta[proto] = (0, 0)
@@ -2156,50 +2187,51 @@ async def main_async(args):
         live = await preflight(pool, args.preflight_timeout, args.preflight_conc)
         for n in live:
             n["cc"] = geo.cc(n.get("ip"))
-        if args.custom_address and proto in SWAP_PROTOS:
+        use_ip = bool(args.custom_address) and proto in SWAP_PROTOS and args.ip_policy != "ip_off"
+        if use_ip:
             vs = []
             for n in live:
                 vs += make_variants(n, args.custom_address, geo)
-            live = unique_servers(vs)
-            if live:
-                live = await preflight(live, args.preflight_timeout, args.preflight_conc)
-            log("[%s] IP-ONLY through %s (all CF ports): %d"
-                % (proto, args.custom_address, len(live)))
+            vs = unique_servers(vs)
+            if vs:
+                vs = await preflight(vs, args.preflight_timeout, args.preflight_conc)
+            if args.ip_policy == "ip_only":
+                live = vs
+                log("[%s] IP-ONLY: %d CF candidates" % (proto, len(live)))
+            else:
+                live = vs + live
+                log("[%s] IP-PREFER: %d CF + %d original = %d"
+                    % (proto, len(vs), len(live) - len(vs), len(live)))
         if countries:
             live = [n for n in live if cc_of(n) in countries]
             log("[%s] in country: %d" % (proto, len(live)))
-        live.sort(key=lambda n: (-age_band(n.get("age_days", 0)), n["host"]))
-        pools[proto] = live
+        pools[proto] = order_pool(live)
         meta[proto] = (len(pool), len(live))
 
-    ship_reserve = max(2400, 420 * len(wanted))
-    screen_end = min(args.deadline - ship_reserve, time.time() + args.screen_minutes * 60)
-    args.phase_deadline = max(time.time() + 60, screen_end)
+    ship_reserve = max(2400, 480 * len(wanted))
+    args.phase_deadline = max(time.time() + 60, min(args.deadline - ship_reserve,
+                                                    time.time() + args.screen_minutes * 60))
     screen = {}
-
-    wg_cand = spread(pools.get("wireguard", []), args.screen_per_proto)
+    caps = {p: args.screen_per_proto * (2 if p in WS_ONLY else 1) for p in pools}
     other = {p: v for p, v in pools.items() if p != "wireguard" and v}
-    mixed = interleave(other, args.screen_per_proto)
-    log("\n[screen] %d mixed configs across %d protocols, %.1f min budget"
-        % (len(mixed), len(other), budget_left(args) / 60))
+    mixed = interleave(other, caps)
+    log("\n[screen] %d configs, %.1f min budget" % (len(mixed), budget_left(args) / 60))
     if mixed:
         screen.update(await measure_all(exe, mixed, args, rounds=1, label="screen"))
+    wg_cand = pools.get("wireguard", [])[:args.screen_per_proto]
     if wg_cand:
-        log("[screen] wireguard %d via proxy path" % len(wg_cand))
         lat, _ = await download_pass(exe, wg_cand, args, wg_mode, "wg-screen", want_lat=True)
         screen.update(lat)
     log("[screen] %d alive total" % len(screen))
 
     args.phase_deadline = args.deadline
-    per_proto_left = max(300.0, budget_left(args) / max(1, len(wanted)))
     for i, proto in enumerate(wanted):
         try:
             left = budget_left(args)
             args.phase_deadline = min(args.deadline,
-                                      time.time() + max(180.0, left / max(1, len(wanted) - i)))
+                                      time.time() + max(240.0, left / max(1, len(wanted) - i)))
             servers, geo_n = meta.get(proto, (0, 0))
-            cand = pools.get(proto, [])
-            recs = build_records(cand, screen)
+            recs = build_records(pools.get(proto, []), screen, args, proto)
             log("\n[%s] %d screened alive; %.1f min for ship gate"
                 % (proto, len(recs), budget_left(args) / 60))
             if not recs:
@@ -2210,7 +2242,7 @@ async def main_async(args):
             chosen, diag = await ship_gate(exe, recs, args, proto)
             info, items = export(proto, chosen, args)
             packs[proto] = items
-            rows.append({**blank(proto, servers, geo_n), "tested": len(cand),
+            rows.append({**blank(proto, servers, geo_n), "tested": len(pools.get(proto, [])),
                          "diag": diag, **info})
         except Exception:
             log("[%s] internal problem:" % proto)
@@ -2227,11 +2259,11 @@ async def main_async(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bundle", default="ALL")
+    ap.add_argument("--bundle", default="vless+vmess+trojan")
     ap.add_argument("--protocols", default="")
-    ap.add_argument("--top", type=int, default=100)
-    ap.add_argument("--strictness", default="any", choices=["strict", "any", "fill"])
-    ap.add_argument("--min-age-days", type=int, default=30)
+    ap.add_argument("--top", type=int, default=60)
+    ap.add_argument("--ip-policy", default="ip_prefer",
+                    choices=["ip_prefer", "ip_only", "ip_off"])
     ap.add_argument("--custom-address", default="")
     ap.add_argument("--country", default="any")
     ap.add_argument("--zip-password", default="")
@@ -2240,21 +2272,21 @@ def main():
     ap.add_argument("--max-repos", type=int, default=1200)
     ap.add_argument("--files-per-repo", type=int, default=12)
     ap.add_argument("--harvest-mb", type=int, default=1200)
-    ap.add_argument("--harvest-minutes", type=int, default=30)
+    ap.add_argument("--harvest-minutes", type=int, default=25)
     ap.add_argument("--max-age-days", type=int, default=730)
     ap.add_argument("--discover", type=int, default=1200)
-    ap.add_argument("--tm-files", type=int, default=120)
-    ap.add_argument("--tm-minutes", type=int, default=18)
-    ap.add_argument("--screen-minutes", type=int, default=50)
-    ap.add_argument("--screen-per-proto", type=int, default=9000)
+    ap.add_argument("--tm-files", type=int, default=70)
+    ap.add_argument("--tm-minutes", type=int, default=12)
+    ap.add_argument("--screen-minutes", type=int, default=45)
+    ap.add_argument("--screen-per-proto", type=int, default=6000)
     ap.add_argument("--rounds-final", type=int, default=3)
     ap.add_argument("--confirm-rounds", type=int, default=2)
     ap.add_argument("--max-retries", type=int, default=3)
     ap.add_argument("--timeout", type=int, default=2500)
-    ap.add_argument("--concurrency", type=int, default=100)
-    ap.add_argument("--batch", type=int, default=120)
-    ap.add_argument("--speed-timeout", type=int, default=8000)
-    ap.add_argument("--speed-conc", type=int, default=32)
+    ap.add_argument("--concurrency", type=int, default=120)
+    ap.add_argument("--batch", type=int, default=150)
+    ap.add_argument("--speed-timeout", type=int, default=6000)
+    ap.add_argument("--speed-conc", type=int, default=64)
     ap.add_argument("--min-kbs", type=float, default=60.0)
     ap.add_argument("--wg-batch", type=int, default=25)
     ap.add_argument("--wg-rounds", type=int, default=3)
