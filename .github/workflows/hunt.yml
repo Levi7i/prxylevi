@@ -1,0 +1,148 @@
+name: Proxy Hunter
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle:
+        description: "Which protocols (pick CUSTOM to type your own list)"
+        required: true
+        default: "ALL"
+        type: choice
+        options:
+          - ALL
+          - vless+vmess+trojan
+          - vless+vmess+trojan+hysteria2
+          - vless
+          - vmess
+          - trojan
+          - hysteria2
+          - tuic
+          - wireguard
+          - CUSTOM
+      protocols:
+        description: "Only used when bundle=CUSTOM. e.g. vless,vmess,trojan,hysteria2,tuic"
+        required: false
+        default: ""
+        type: string
+      quantity:
+        description: "Configs PER protocol"
+        required: true
+        default: "100"
+        type: string
+      strictness:
+        description: "strict = only >=min-age | any = any proven age | fill = allow 0d to reach target"
+        required: true
+        default: "any"
+        type: choice
+        options: [strict, any, fill]
+      min_age_days:
+        description: "Minimum proven age in days (used by 'strict', and as the top preference)"
+        required: true
+        default: "30"
+        type: string
+      custom_address:
+        description: "Custom IP - applies ONLY to vless/vmess/trojan (blank = off)"
+        required: false
+        default: "104.16.252.55"
+        type: string
+      country:
+        description: "Country flag"
+        required: true
+        default: "🌍 Any"
+        type: choice
+        options: ["🌍 Any","🇺🇸 US","🇩🇪 DE","🇳🇱 NL","🇬🇧 GB","🇫🇷 FR","🇯🇵 JP","🇸🇬 SG","🇨🇦 CA","🇫🇮 FI"]
+      country_code:
+        description: "OR any code(s): SE, TR, PL, AE, IR ... overrides flag"
+        required: false
+        default: ""
+        type: string
+      zip_password:
+        description: "Zip password (blank = plain zip, filled = AES-256)"
+        required: false
+        default: ""
+        type: string
+  schedule:
+    - cron: "0 3 1 * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: proxy-hunter
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 175
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install sing-box
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/sb
+          gh release download --repo SagerNet/sing-box \
+            --pattern '*-linux-amd64.tar.gz' --dir /tmp/sb --clobber
+          FILE=$(ls /tmp/sb/*-linux-amd64.tar.gz | head -n 1)
+          tar -xzf "$FILE" -C /tmp/sb
+          BIN=$(find /tmp/sb -type f -name sing-box | head -n 1)
+          sudo install -m 755 "$BIN" /usr/local/bin/sing-box
+          sing-box version
+
+      - name: Hunt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUNDLE: ${{ github.event.inputs.bundle || 'ALL' }}
+          PROTOCOLS: ${{ github.event.inputs.protocols }}
+          QUANTITY: ${{ github.event.inputs.quantity || '100' }}
+          STRICT: ${{ github.event.inputs.strictness || 'any' }}
+          MINAGE: ${{ github.event.inputs.min_age_days || '30' }}
+          ADDR: ${{ github.event.inputs.custom_address }}
+          COUNTRY: ${{ github.event.inputs.country_code || github.event.inputs.country || 'any' }}
+          ZPASS: ${{ github.event.inputs.zip_password }}
+        run: |
+          python nodehunt.py \
+            --bundle "$BUNDLE" --protocols "$PROTOCOLS" \
+            --top "$QUANTITY" --strictness "$STRICT" --min-age-days "$MINAGE" \
+            --custom-address "$ADDR" --country "$COUNTRY" \
+            --zip-password "$ZPASS" \
+            --out-dir out --ledger ledger/seen.tsv \
+            --max-repos 1200 --files-per-repo 12 \
+            --harvest-mb 1200 --harvest-minutes 30 \
+            --max-age-days 730 --discover 1200 \
+            --tm-files 120 --tm-minutes 18 \
+            --screen-minutes 50 --screen-per-proto 9000 \
+            --batch 120 --concurrency 100 --timeout 2500 \
+            --rounds-final 3 --confirm-rounds 2 --max-retries 3 \
+            --speed-timeout 8000 --speed-conc 32 --min-kbs 60 \
+            --wg-batch 25 --wg-rounds 3 \
+            --max-minutes 160
+
+      - name: Save into repo
+        if: always()
+        run: |
+          git config user.name  "proxy-hunter-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A out ledger
+          git commit -m "Session $(date -u '+%Y-%m-%d %H:%M UTC')" || echo "No changes"
+          git push || echo "Push skipped - use artifact"
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
