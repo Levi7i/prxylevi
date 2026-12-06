@@ -1,0 +1,7 @@
+trojan://zhs000666@104.16.252.55:2087?fp=firefox&host=666-4sd.pages.dev&path=%2F%3Fed%3D2560%26proxyip%3Dts.hpc.tw&security=tls&sni=666-4sd.pages.dev&type=ws#%F0%9F%87%BA%F0%9F%87%B8%20GOLD%2058ms
+trojan://bpb-trojan@104.16.252.55:2083?security=tls&sni=kargar001.pages.dev&alpn=h3&fp=randomized&allowlnsecure=1&type=ws&host=kargar001.pages.dev&path=%2Ftr%3Fed%3D2560#%F0%9F%87%BA%F0%9F%87%B8%20GOLD%20279ms
+trojan://bpb-trojan@104.16.252.55:2053?security=tls&sni=kargar001.pages.dev&alpn=h3&fp=randomized&allowlnsecure=1&type=ws&host=kargar001.pages.dev&path=%2Ftr%3Fed%3D2560#%F0%9F%87%BA%F0%9F%87%B8%20SILVER%20274ms
+trojan://bpb-trojan@104.16.252.55:443?security=tls&sni=kargar001.pages.dev&alpn=h3&fp=randomized&allowlnsecure=1&type=ws&host=kargar001.pages.dev&path=%2Ftr%3Fed%3D2560#%F0%9F%87%BA%F0%9F%87%B8%20SILVER%20286ms
+trojan://bpb-trojan@104.16.252.55:8443?security=tls&sni=kargar001.pages.dev&alpn=h3&fp=randomized&allowlnsecure=1&type=ws&host=kargar001.pages.dev&path=%2Ftr%3Fed%3D2560#%F0%9F%87%BA%F0%9F%87%B8%20SILVER%20279ms
+trojan://bpb-trojan@104.16.252.55:2087?security=tls&sni=kargar001.pages.dev&alpn=h3&fp=randomized&allowlnsecure=1&type=ws&host=kargar001.pages.dev&path=%2Ftr%3Fed%3D2560#%F0%9F%87%BA%F0%9F%87%B8%20SILVER%20141ms
+trojan://2a75f0b3-b82a-424d-888b-4ef2eb08654c@104.16.252.55:443?type=ws&path=%2Fdownload&host=de01.node.qixi.best&security=tls&sni=de01.node.qixi.best&fp=firefox#%F0%9F%87%BA%F0%9F%87%B8%20SILVER%20219ms
