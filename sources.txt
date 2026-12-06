@@ -67,3 +67,9 @@ bannedbook/fanqiang
 Misaka-blog/warp-script
 fscarmen/warp
 P3TERX/warp.sh
+# Cloudflare-worker heavy sources — these are what work through a CF IP
+vless-worker
+cloudflare-worker-vless
+v2ray-worker
+worker-vless-sub
+cf-worker-proxy
