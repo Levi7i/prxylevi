@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       bundle:
-        description: "Protocols (CUSTOM = type your own below)"
+        description: "Protocols (CUSTOM to type your own list)"
         required: true
         default: "vless+vmess+trojan"
         type: choice
         options:
+          - ALL
           - vless+vmess+trojan
           - vless+vmess+trojan+hysteria2+ss
-          - ALL
           - vless
           - vmess
           - trojan
@@ -20,7 +20,7 @@ on:
           - wireguard
           - CUSTOM
       protocols:
-        description: "Only if bundle=CUSTOM"
+        description: "Only if bundle=CUSTOM. e.g. vless,vmess,trojan,hysteria2"
         required: false
         default: ""
         type: string
@@ -30,28 +30,21 @@ on:
         default: "100"
         type: string
       custom_address:
-        description: "Custom IP(s) comma-separated. vless/vmess/trojan ONLY. Blank = use own addresses"
+        description: "Custom IP - ONLY vless/vmess/trojan use it. Only this IP ships."
         required: false
         default: "104.16.252.55"
         type: string
-      min_tier:
-        description: "bronze = fill the bucket | silver = need real bandwidth | gold = strict"
-        required: true
-        default: "bronze"
-        type: choice
-        options: [bronze, silver, gold]
-      insecure_variants:
-        description: "Also try allowInsecure=1 (tagged INS). More yield, weaker TLS check"
-        required: true
-        default: "yes"
-        type: choice
-        options: ["yes", "no"]
       longevity:
-        description: "Age evidence for hysteria2 / ss ONLY. Never affects the trio"
+        description: "Age filter - applies ONLY to hysteria2 + shadowsocks"
         required: true
         default: "off"
         type: choice
-        options: ["off", "hysteria2", "ss", "hysteria2+ss"]
+        options: [off, hy2_ss_any, hy2_ss_strict]
+      min_age_days:
+        description: "Age threshold for hy2_ss_strict"
+        required: true
+        default: "30"
+        type: string
       country:
         description: "Country flag"
         required: true
@@ -63,6 +56,12 @@ on:
         required: false
         default: ""
         type: string
+      fill_mode:
+        description: "tiered = GOLD then SILVER then BRONZE | gold_only = strict"
+        required: true
+        default: "tiered"
+        type: choice
+        options: [tiered, gold_only]
       zip_password:
         description: "Zip password (blank = plain, filled = AES-256)"
         required: false
@@ -81,7 +80,7 @@ concurrency:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 178
+    timeout-minutes: 175
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -110,33 +109,35 @@ jobs:
       - name: Hunt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BUNDLE: ${{ github.event.inputs.bundle || 'vless+vmess+trojan' }}
+          BUNDLE: ${{ github.event.inputs.bundle || 'ALL' }}
           PROTOCOLS: ${{ github.event.inputs.protocols }}
           QUANTITY: ${{ github.event.inputs.quantity || '100' }}
           ADDR: ${{ github.event.inputs.custom_address }}
-          TIER: ${{ github.event.inputs.min_tier || 'bronze' }}
-          INSEC: ${{ github.event.inputs.insecure_variants || 'yes' }}
-          LONGEV: ${{ github.event.inputs.longevity || 'off' }}
+          LONG: ${{ github.event.inputs.longevity || 'off' }}
+          MINAGE: ${{ github.event.inputs.min_age_days || '30' }}
           COUNTRY: ${{ github.event.inputs.country_code || github.event.inputs.country || 'any' }}
+          FILL: ${{ github.event.inputs.fill_mode || 'tiered' }}
           ZPASS: ${{ github.event.inputs.zip_password }}
         run: |
-          IV=""; if [ "$INSEC" = "yes" ]; then IV="--insecure-variants"; fi
           python nodehunt.py \
             --bundle "$BUNDLE" --protocols "$PROTOCOLS" \
             --top "$QUANTITY" --custom-address "$ADDR" \
-            --min-tier "$TIER" --longevity "$LONGEV" \
-            --country "$COUNTRY" --zip-password "$ZPASS" $IV \
+            --longevity "$LONG" --min-age-days "$MINAGE" \
+            --country "$COUNTRY" --fill-mode "$FILL" \
+            --zip-password "$ZPASS" \
             --out-dir out --ledger ledger/seen.tsv \
             --max-repos 1400 --files-per-repo 14 \
-            --harvest-mb 1400 --harvest-minutes 24 \
+            --harvest-mb 1400 --harvest-minutes 28 \
             --max-age-days 730 --discover 1400 \
             --tm-files 60 --tm-minutes 10 \
-            --screen-minutes 45 --screen-per-proto 22000 \
-            --batch 150 --probe-conc 64 --timeout 2500 \
-            --ship-rounds 3 --confirm-rounds 2 --max-retries 4 \
-            --speed-timeout 6000 --min-kbs 60 --silver-kbs 15 \
-            --max-variants 500000 --wg-batch 25 \
-            --max-minutes 165
+            --screen-minutes 45 --screen-per-proto 14000 \
+            --screen-timeout 5000 --ship-timeout 6000 \
+            --batch 120 --concurrency 110 \
+            --rounds-final 3 --confirm-rounds 2 --max-retries 3 \
+            --speed-timeout 12000 --speed-conc 40 --speed-bytes 131072 \
+            --gold-ms 400 --gold-kbs 150 --silver-kbs 25 \
+            --wg-batch 25 --wg-rounds 3 \
+            --max-minutes 160
 
       - name: Save into repo
         if: always()
