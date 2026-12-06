@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-nodehunt v10 - CF-aware targeting, tiered fill, brutal retry.
+nodehunt v10.1 - CF-aware targeting, tiered fill, brutal retry, bulletproof inputs.
 
 TRIO (vless/vmess/trojan): WebSocket only, no age filter, custom IP locked.
   Only Cloudflare-fronted configs get IP variants (checked against real CF ranges).
-  Original address is NOT preflighted when swapping - it's irrelevant.
+  Original address is NOT preflighted when swapping - it is irrelevant.
 HY2 / SS: optional longevity filter.
 Everything else: unrestricted transport, no age filter.
 
 Tiers: GOLD (fast+stable) > SILVER (works well) > BRONZE (proven alive+bytes).
 Nothing untested ships. Every link is rebuilt, re-parsed, tested, rechecked.
+
+All CLI inputs are normalised, never rejected. Bad values fall back to defaults.
 """
 from __future__ import annotations
 
@@ -58,7 +60,7 @@ try:
 except Exception:
     pyzipper = None
 
-UA = {"User-Agent": "nodehunt/10.0"}
+UA = {"User-Agent": "nodehunt/10.1"}
 SCHEMES = {"vless": "vless", "vmess": "vmess", "trojan": "trojan", "ss": "ss",
            "hysteria2": "hysteria2", "hy2": "hysteria2", "hysteria": "hysteria",
            "hy": "hysteria", "tuic": "tuic", "anytls": "anytls",
@@ -84,6 +86,17 @@ CF_FALLBACK = ["173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
 CF_NETS = []
 MAXFILE = 8_000_000
 TIERS = ("GOLD", "SILVER", "BRONZE")
+
+CC_SET = set("""
+AD AE AF AG AL AM AO AR AT AU AZ BA BB BD BE BF BG BH BI BJ BN BO BR BS BT BW
+BY BZ CA CD CF CG CH CI CL CM CN CO CR CU CV CY CZ DE DJ DK DM DO DZ EC EE EG
+ER ES ET FI FJ FM FR GA GB GD GE GH GM GN GQ GR GT GW GY HK HN HR HT HU ID IE
+IL IN IQ IR IS IT JM JO JP KE KG KH KI KM KN KP KR KW KZ LA LB LC LI LK LR LS
+LT LU LV LY MA MC MD ME MG MH MK ML MM MN MO MR MT MU MV MW MX MY MZ NA NE NG
+NI NL NO NP NZ OM PA PE PG PH PK PL PT PW PY QA RO RS RU RW SA SB SC SD SE SG
+SI SK SL SM SN SO SR SS ST SV SY SZ TD TG TH TJ TL TM TN TO TR TT TV TW TZ UA
+UG US UY UZ VA VC VE VN VU WS YE ZA ZM ZW
+""".split())
 
 LINK_RE = re.compile(r"(?:vless|vmess|trojan|ss|hysteria2|hy2|hysteria|hy|tuic|anytls|"
                      r"wireguard|wg|socks5|socks|https?)://[^\s\"'<>`\\]+", re.I)
@@ -154,7 +167,7 @@ def is_ip(h):
     try:
         ipaddress.ip_address(h)
         return True
-    except ValueError:
+    except Exception:
         return False
 
 
@@ -212,11 +225,19 @@ def flag(cc):
 
 
 def parse_country(s):
+    """Only real ISO codes as standalone words. 'false' can never become Lesotho."""
     s = (s or "").strip()
-    if not s or "ANY" in s.upper():
+    if not s:
         return None
-    return {c.upper() for c in re.findall(r"[A-Za-z]{2}", s)
-            if c.upper() not in ("AN", "NY")} or None
+    low = s.lower().strip()
+    if low in ("any", "all", "false", "true", "off", "on", "none", "no",
+               "yes", "0", "1", "null", "undefined", "world", "global"):
+        return None
+    if "ANY" in s.upper() or "ALL" in s.upper():
+        return None
+    toks = re.findall(r"\b([A-Za-z]{2})\b", s.upper())
+    out = {t for t in toks if t in CC_SET}
+    return out or None
 
 
 def cc_of(n):
@@ -1104,6 +1125,9 @@ def interleave(pools, cap_each):
 async def resolve_names(names, timeout, conc):
     loop = asyncio.get_running_loop()
     sem = asyncio.Semaphore(conc)
+    for h in names:
+        if h and is_ip(h):
+            DNS_CACHE[h] = h
     todo = sorted({h for h in names if h and not is_ip(h) and h not in DNS_CACHE})
     done = 0
 
@@ -1121,9 +1145,6 @@ async def resolve_names(names, timeout, conc):
             if done % 3000 == 0:
                 log("      dns %d/%d" % (done, len(todo)))
 
-    for h in names:
-        if is_ip(h):
-            DNS_CACHE[h] = h
     if todo:
         await asyncio.gather(*(one(h) for h in todo))
     return len(todo)
@@ -1626,7 +1647,7 @@ async def measure_all(exe, nodes, args, rounds=None, label="test", timeout=None)
 
 
 async def download_pass(exe, nodes, args, wg_mode=None, label="speed", want_lat=False):
-    """FIXED: validates bad batches and CONTINUES instead of aborting everything."""
+    """Validates bad batches and CONTINUES. Never aborts the whole pass."""
     lat, kbs = {}, {}
     if not nodes:
         return lat, kbs
@@ -2122,11 +2143,16 @@ async def main_async(args):
     args.deadline = T0 + args.max_minutes * 60
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=512))
     fresh_output(args.out_dir)
-    args.top = max(1, args.top)
     countries = parse_country(args.country)
     wanted = resolve_protocols(args.bundle, args.protocols)
-    log("[config] protocols=%s target=%d/each fill=%s ip=%s longevity=%s"
-        % (wanted, args.top, args.fill_mode, args.custom_address or "-", args.longevity))
+
+    if args.custom_address and not is_ip(args.custom_address):
+        log("[config] custom-address %r is not a valid IP - disabling" % args.custom_address)
+        args.custom_address = ""
+
+    log("[config] protocols=%s target=%d/each fill=%s ip=%s longevity=%s country=%s"
+        % (wanted, args.top, args.fill_mode, args.custom_address or "-", args.longevity,
+           sorted(countries) if countries else "ANY"))
     log("[rule] WS-only + custom IP: vless/vmess/trojan ONLY. Age filter: hy2/ss ONLY.")
 
     def blank(p, s=0, g=0):
@@ -2177,7 +2203,7 @@ async def main_async(args):
         return
 
     tm = {}
-    if args.longevity != "off" and ({"hysteria2", "ss"} & set(wanted)):
+    if args.longevity != "off" and (LONG_PROTOS & set(wanted)):
         try:
             tm = await time_machine(docs, args)
         except Exception as e:
@@ -2235,11 +2261,10 @@ async def main_async(args):
             continue
 
         if ip_only:
-            # Resolve HOST headers, not server addresses. Original address is irrelevant.
             n_new = await resolve_names([effective_host(x) for x in pool],
                                         args.preflight_timeout, args.preflight_conc)
             cf = [x for x in pool if cf_fronted(x)]
-            log("[%s] %d new host DNS lookups -> %d/%d Cloudflare-fronted (%.0f%%)"
+            log("[%s] %d new host DNS -> %d/%d Cloudflare-fronted (%.0f%%)"
                 % (proto, n_new, len(cf), len(pool), 100.0 * len(cf) / max(1, len(pool))))
             for x in cf:
                 x["cc"] = geo.cc(DNS_CACHE.get(effective_host(x)))
@@ -2262,7 +2287,6 @@ async def main_async(args):
                                  x["host"]))
         pools[proto] = live
 
-    # IP health probe
     if args.custom_address:
         sample = []
         for p in wanted:
@@ -2270,15 +2294,15 @@ async def main_async(args):
                 sample += pools[p][:12]
         if sample:
             args.phase_deadline = min(args.deadline, time.time() + 180)
-            lat = await measure_all(exe, sample, args, rounds=1, label="iphealth",
-                                    timeout=args.screen_timeout)
+            await measure_all(exe, sample, args, rounds=1, label="iphealth",
+                              timeout=args.screen_timeout)
             _, kb = await download_pass(exe, sample, args, None, "iphealth-dl")
             pct = 100.0 * len(kb) / len(sample)
             iphealth = "%d/%d passed (%.0f%%)" % (len(kb), len(sample), pct)
             log("\n[IP HEALTH] %s through %s" % (iphealth, args.custom_address))
             if pct < 5:
-                log("[IP HEALTH] WARNING: this IP is passing almost nothing. "
-                    "It may be throttled or blocked. Yield will be low regardless of testing.")
+                log("[IP HEALTH] WARNING: this IP passes almost nothing. It may be "
+                    "throttled or blocked. Yield will be low regardless of testing.")
 
     ship_reserve = max(2400, 480 * len(wanted))
     args.phase_deadline = max(time.time() + 60,
@@ -2331,48 +2355,85 @@ async def main_async(args):
     log("\nDone in %.1f min. Output: %s" % ((time.time() - T0) / 60, args.out_dir))
 
 
+# ------------------------------------------------------------------ bulletproof CLI
+def _choice(mapping, fallback):
+    def t(v):
+        return mapping.get(str(v or "").strip().lower(), fallback)
+    return t
+
+
+LONG_MAP = {"off": "off", "false": "off", "no": "off", "none": "off", "": "off",
+            "0": "off", "null": "off", "undefined": "off",
+            "any": "hy2_ss_any", "true": "hy2_ss_any", "yes": "hy2_ss_any",
+            "on": "hy2_ss_any", "1": "hy2_ss_any", "hy2_ss_any": "hy2_ss_any",
+            "strict": "hy2_ss_strict", "hy2_ss_strict": "hy2_ss_strict"}
+FILL_MAP = {"tiered": "tiered", "": "tiered", "false": "tiered", "0": "tiered",
+            "no": "tiered", "off": "tiered", "null": "tiered",
+            "gold": "gold_only", "gold_only": "gold_only",
+            "true": "gold_only", "1": "gold_only", "yes": "gold_only"}
+
+
+def _pos_int(default, lo=1, hi=1000000):
+    def t(v):
+        try:
+            n = int(float(str(v).strip()))
+        except Exception:
+            return default
+        return max(lo, min(hi, n))
+    return t
+
+
+def _num(default, lo=0.0, hi=1e9):
+    def t(v):
+        try:
+            x = float(str(v).strip())
+        except Exception:
+            return default
+        return max(lo, min(hi, x))
+    return t
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bundle", default="ALL")
     ap.add_argument("--protocols", default="")
-    ap.add_argument("--top", type=int, default=100)
+    ap.add_argument("--top", type=_pos_int(100), default=100)
     ap.add_argument("--custom-address", default="")
-    ap.add_argument("--longevity", default="off",
-                    choices=["off", "hy2_ss_any", "hy2_ss_strict"])
-    ap.add_argument("--min-age-days", type=int, default=30)
-    ap.add_argument("--fill-mode", default="tiered", choices=["tiered", "gold_only"])
+    ap.add_argument("--longevity", type=_choice(LONG_MAP, "off"), default="off")
+    ap.add_argument("--min-age-days", type=_pos_int(30), default=30)
+    ap.add_argument("--fill-mode", type=_choice(FILL_MAP, "tiered"), default="tiered")
     ap.add_argument("--country", default="any")
     ap.add_argument("--zip-password", default="")
     ap.add_argument("--out-dir", default="out")
     ap.add_argument("--ledger", default="ledger/seen.tsv")
-    ap.add_argument("--max-repos", type=int, default=1400)
-    ap.add_argument("--files-per-repo", type=int, default=14)
-    ap.add_argument("--harvest-mb", type=int, default=1400)
-    ap.add_argument("--harvest-minutes", type=int, default=28)
-    ap.add_argument("--max-age-days", type=int, default=730)
-    ap.add_argument("--discover", type=int, default=1400)
-    ap.add_argument("--tm-files", type=int, default=60)
-    ap.add_argument("--tm-minutes", type=int, default=10)
-    ap.add_argument("--screen-minutes", type=int, default=45)
-    ap.add_argument("--screen-per-proto", type=int, default=14000)
-    ap.add_argument("--screen-timeout", type=int, default=5000)
-    ap.add_argument("--ship-timeout", type=int, default=6000)
-    ap.add_argument("--rounds-final", type=int, default=3)
-    ap.add_argument("--confirm-rounds", type=int, default=2)
-    ap.add_argument("--max-retries", type=int, default=3)
-    ap.add_argument("--concurrency", type=int, default=110)
-    ap.add_argument("--batch", type=int, default=120)
-    ap.add_argument("--speed-timeout", type=int, default=12000)
-    ap.add_argument("--speed-conc", type=int, default=40)
-    ap.add_argument("--speed-bytes", type=int, default=131072)
-    ap.add_argument("--gold-ms", type=float, default=400.0)
-    ap.add_argument("--gold-kbs", type=float, default=150.0)
-    ap.add_argument("--silver-kbs", type=float, default=25.0)
-    ap.add_argument("--wg-batch", type=int, default=25)
-    ap.add_argument("--wg-rounds", type=int, default=3)
-    ap.add_argument("--max-minutes", type=int, default=160)
-    ap.add_argument("--preflight-timeout", type=float, default=2.0)
-    ap.add_argument("--preflight-conc", type=int, default=800)
+    ap.add_argument("--max-repos", type=_pos_int(1400), default=1400)
+    ap.add_argument("--files-per-repo", type=_pos_int(14), default=14)
+    ap.add_argument("--harvest-mb", type=_pos_int(1400), default=1400)
+    ap.add_argument("--harvest-minutes", type=_pos_int(28), default=28)
+    ap.add_argument("--max-age-days", type=_pos_int(730), default=730)
+    ap.add_argument("--discover", type=_pos_int(1400), default=1400)
+    ap.add_argument("--tm-files", type=_pos_int(60), default=60)
+    ap.add_argument("--tm-minutes", type=_pos_int(10), default=10)
+    ap.add_argument("--screen-minutes", type=_pos_int(45), default=45)
+    ap.add_argument("--screen-per-proto", type=_pos_int(14000), default=14000)
+    ap.add_argument("--screen-timeout", type=_pos_int(5000), default=5000)
+    ap.add_argument("--ship-timeout", type=_pos_int(6000), default=6000)
+    ap.add_argument("--rounds-final", type=_pos_int(3), default=3)
+    ap.add_argument("--confirm-rounds", type=_pos_int(2), default=2)
+    ap.add_argument("--max-retries", type=_pos_int(3), default=3)
+    ap.add_argument("--concurrency", type=_pos_int(110), default=110)
+    ap.add_argument("--batch", type=_pos_int(120), default=120)
+    ap.add_argument("--speed-timeout", type=_pos_int(12000), default=12000)
+    ap.add_argument("--speed-conc", type=_pos_int(40), default=40)
+    ap.add_argument("--speed-bytes", type=_pos_int(131072), default=131072)
+    ap.add_argument("--gold-ms", type=_num(400.0), default=400.0)
+    ap.add_argument("--gold-kbs", type=_num(150.0), default=150.0)
+    ap.add_argument("--silver-kbs", type=_num(25.0), default=25.0)
+    ap.add_argument("--wg-batch", type=_pos_int(25), default=25)
+    ap.add_argument("--wg-rounds", type=_pos_int(3), default=3)
+    ap.add_argument("--max-minutes", type=_pos_int(160), default=160)
+    ap.add_argument("--preflight-timeout", type=_num(2.0), default=2.0)
+    ap.add_argument("--preflight-conc", type=_pos_int(800), default=800)
     ap.add_argument("--workdir", default=".nh")
     ap.add_argument("--bindir", default="bin")
     args = ap.parse_args()
